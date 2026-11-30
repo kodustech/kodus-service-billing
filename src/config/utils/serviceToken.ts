@@ -147,35 +147,24 @@ function matches(provided: string, expected: string): boolean {
   return a.length === b.length && crypto.timingSafeEqual(a, b);
 }
 
+/** Why a request's signature was not accepted, or "ok". */
+export type SignatureVerdict =
+  | "ok"
+  | "no-secret"
+  | "missing"
+  | "stale"
+  | "invalid";
+
 /**
- * Express middleware: require a valid signature on the credit routes. Fails
- * CLOSED — no secret configured answers 500, never "open for everyone".
+ * Check the caller's signature over this exact request. Shared by the strict
+ * credit guard and the all-routes guard below so both read one contract.
  */
-export function requireServiceToken(
-  req: Request,
-  res: Response,
-  next: NextFunction,
-): void {
+export function verifyServiceSignature(req: Request): SignatureVerdict {
   const secrets = acceptedSecrets();
-  if (secrets.length === 0) {
-    console.error(
-      `Neither ${SERVICE_TOKEN_ENV} nor ${WEBHOOK_SECRET_ENV} is configured — ` +
-        `refusing credit routes. Set the webhook secret (already required for ` +
-        `outbound notifications) to enable prepaid credits.`,
-    );
-    res.status(500).json({ error: "Service secret not configured" });
-    return;
-  }
-  logSecretSource();
+  if (secrets.length === 0) return "no-secret";
 
   const provided = req.header(SIGNATURE_HEADER);
-  if (!provided) {
-    console.warn(
-      `Rejected a credit request with no ${SIGNATURE_HEADER}: ${req.method} ${req.path}`,
-    );
-    res.status(401).json({ error: "Unauthorized" });
-    return;
-  }
+  if (!provided) return "missing";
 
   // Freshness first: a signature that leaked into a log or a trace must stop
   // working, and the check is cheap.
@@ -186,12 +175,7 @@ export function requireServiceToken(
     !Number.isFinite(timestampMs) ||
     Math.abs(Date.now() - timestampMs) > SIGNATURE_MAX_SKEW_MS
   ) {
-    console.warn(
-      `Rejected a credit request with a missing or stale ${TIMESTAMP_HEADER} ` +
-        `(${timestamp || "absent"}): ${req.method} ${req.path}`,
-    );
-    res.status(401).json({ error: "Unauthorized" });
-    return;
+    return "stale";
   }
 
   // `req.path` here is relative to the router mount (/api/billing), so sign
@@ -218,14 +202,118 @@ export function requireServiceToken(
     rawBody,
   );
 
-  if (!secrets.some((secret) => matches(provided, sign(secret, payload)))) {
+  return secrets.some((secret) => matches(provided, sign(secret, payload)))
+    ? "ok"
+    : "invalid";
+}
+
+/**
+ * Express middleware: require a valid signature on the credit routes. Fails
+ * CLOSED — no secret configured answers 500, never "open for everyone".
+ */
+export function requireServiceToken(
+  req: Request,
+  res: Response,
+  next: NextFunction,
+): void {
+  const verdict = verifyServiceSignature(req);
+  if (verdict === "no-secret") {
+    console.error(
+      `Neither ${SERVICE_TOKEN_ENV} nor ${WEBHOOK_SECRET_ENV} is configured — ` +
+        `refusing credit routes. Set the webhook secret (already required for ` +
+        `outbound notifications) to enable prepaid credits.`,
+    );
+    res.status(500).json({ error: "Service secret not configured" });
+    return;
+  }
+  logSecretSource();
+  if (verdict !== "ok") {
     console.warn(
-      `Rejected a credit request with an invalid ${SIGNATURE_HEADER}: ` +
-        `${req.method} ${fullPath}`,
+      `Rejected a credit request (${verdict} ${SIGNATURE_HEADER}): ${req.method} ${req.path}`,
     );
     res.status(401).json({ error: "Unauthorized" });
     return;
   }
-
   next();
+}
+
+// ── Every other route ────────────────────────────────────────────────────
+//
+// Outside /credits this service has trusted the organizationId in the
+// request since it was written: assign-license, migrate-to-free, trial,
+// portal/:org/:team and the license reads. On 2026-11-30 a scanner read
+// license data for chosen orgs with no credential at all. Every legitimate
+// caller already signs (the API's AxiosLicenseService interceptor signs every
+// call; the web signs its server-side fetches and its browser proxy), so the
+// same signature is required here.
+//
+// Rollout: BILLING_SIGNATURE_MODE=report (the default) lets an unsigned
+// request through and logs it as `[billing-signature] would reject`; once
+// those lines stop, set BILLING_SIGNATURE_MODE=enforce and they get 401.
+
+export const SIGNATURE_MODE_ENV = "BILLING_SIGNATURE_MODE";
+
+/**
+ * Reachable without a signature: Stripe's webhook (Stripe signs it with its
+ * own secret, checked in the controller) and two reads that name no tenant.
+ * Paths are relative to the /api/billing mount.
+ */
+export const UNSIGNED_ROUTES: ReadonlyArray<{ method: string; path: string }> =
+  [
+    { method: "POST", path: "/webhook" },
+    { method: "GET", path: "/plans" },
+    { method: "GET", path: "/trial-terms" },
+  ];
+
+export function signatureMode(): "enforce" | "report" {
+  return (process.env[SIGNATURE_MODE_ENV] ?? "").trim().toLowerCase() ===
+    "enforce"
+    ? "enforce"
+    : "report";
+}
+
+/**
+ * Express middleware for the whole billing router. /credits keeps its own
+ * strict guard (always enforced), so it is skipped here.
+ */
+export function requireSignedCaller(
+  req: Request,
+  res: Response,
+  next: NextFunction,
+): void {
+  const path = req.path;
+  if (/^\/credits(\/|$)/i.test(path)) return next();
+  if (
+    UNSIGNED_ROUTES.some(
+      (r) => r.method === req.method.toUpperCase() && r.path === path,
+    )
+  ) {
+    return next();
+  }
+
+  const verdict = verifyServiceSignature(req);
+  if (verdict === "ok") return next();
+
+  if (signatureMode() === "report") {
+    console.warn(
+      `[billing-signature] would reject (${verdict}): ${req.method} ${path} ` +
+        `from ${req.ip ?? "unknown"}`,
+    );
+    return next();
+  }
+
+  if (verdict === "no-secret") {
+    console.error(
+      `[billing-signature] ${SIGNATURE_MODE_ENV}=enforce but neither ` +
+        `${SERVICE_TOKEN_ENV} nor ${WEBHOOK_SECRET_ENV} is set — refusing.`,
+    );
+    res.status(500).json({ error: "Service secret not configured" });
+    return;
+  }
+  console.warn(
+    `[billing-signature] rejected (${verdict}): ${req.method} ${path} from ${
+      req.ip ?? "unknown"
+    }`,
+  );
+  res.status(401).json({ error: "Unauthorized" });
 }

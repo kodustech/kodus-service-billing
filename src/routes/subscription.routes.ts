@@ -1,10 +1,18 @@
 import { Router } from "express";
-import { requireServiceToken } from "../config/utils/serviceToken";
+import {
+  requireServiceToken,
+  requireSignedCaller,
+} from "../config/utils/serviceToken";
 import express from "express";
 import { SubscriptionController } from "../controllers/SubscriptionController";
 import { cacheMiddleware } from "../middlewares/cacheMiddleware";
 
 const router: Router = Router();
+
+// Every route requires the caller's signature (report-only until
+// BILLING_SIGNATURE_MODE=enforce), except Stripe's webhook and the two
+// tenant-less reads. Registered FIRST so no route can slip in above it.
+router.use(requireSignedCaller);
 
 /**
  * @openapi
