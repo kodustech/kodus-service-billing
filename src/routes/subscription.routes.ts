@@ -2,6 +2,7 @@ import { Router } from "express";
 import { requireServiceToken } from "../config/utils/serviceToken";
 import express from "express";
 import { SubscriptionController } from "../controllers/SubscriptionController";
+import { OrganizationDeletionController } from "../controllers/OrganizationDeletionController";
 import { cacheMiddleware } from "../middlewares/cacheMiddleware";
 
 const router: Router = Router();
@@ -1322,6 +1323,159 @@ router.post("/credits/debit", async (req, res) => {
  */
 router.post("/credits/adjust", async (req, res) => {
   await SubscriptionController.adjustCredits(req, res);
+});
+
+// ── Organization deletion ─────────────────────────────────────────────────
+//
+// Called by kodus-ai's deletion runner only: they cancel every subscription
+// of an organization and delete its billing records, and take the
+// organization from the path. Same signed service token as /credits.
+router.use("/organizations", requireServiceToken);
+
+/**
+ * @openapi
+ * /api/billing/organizations/{organizationId}/deletion-preview:
+ *   get:
+ *     tags: [Billing]
+ *     summary: What deleting the organization cancels
+ *     description: Its subscriptions (workspace and Git connections), trial end and prepaid credit balance, for the confirmation screen.
+ *     operationId: getOrganizationDeletionPreview
+ *     parameters:
+ *       - in: path
+ *         name: organizationId
+ *         required: true
+ *         schema:
+ *           type: string
+ *           format: uuid
+ *     responses:
+ *       "200":
+ *         description: The preview.
+ *       "400":
+ *         description: Invalid organization id.
+ *       "401":
+ *         description: Missing or invalid service signature.
+ */
+router.get(
+  "/organizations/:organizationId/deletion-preview",
+  async (req, res) => {
+    await OrganizationDeletionController.preview(req, res);
+  },
+);
+
+/**
+ * @openapi
+ * /api/billing/organizations/{organizationId}/freeze:
+ *   post:
+ *     tags: [Billing]
+ *     summary: Freeze a deleting organization's billing
+ *     description: From then on, checkouts, credit purchases, auto top-ups and debits answer 409 ORGANIZATION_DELETING. Idempotent per deletion id.
+ *     operationId: freezeOrganizationBilling
+ *     parameters:
+ *       - in: path
+ *         name: organizationId
+ *         required: true
+ *         schema:
+ *           type: string
+ *           format: uuid
+ *     requestBody:
+ *       required: true
+ *       content:
+ *         application/json:
+ *           schema:
+ *             type: object
+ *             required: [deletionId]
+ *             properties:
+ *               deletionId:
+ *                 type: string
+ *                 format: uuid
+ *     responses:
+ *       "200":
+ *         description: "{ frozen: true }"
+ *       "400":
+ *         description: Invalid ids.
+ *       "401":
+ *         description: Missing or invalid service signature.
+ */
+router.post("/organizations/:organizationId/freeze", async (req, res) => {
+  await OrganizationDeletionController.freeze(req, res);
+});
+
+/**
+ * @openapi
+ * /api/billing/organizations/{organizationId}/close:
+ *   post:
+ *     tags: [Billing]
+ *     summary: Close a deleting organization's billing
+ *     description: Cancels every subscription in scope without proration, expires open checkouts, settles in-flight auto top-ups, refunds those charged after the freeze and detaches saved cards. `done` is true only when nothing can charge any more. Idempotent per deletion id.
+ *     operationId: closeOrganizationBilling
+ *     parameters:
+ *       - in: path
+ *         name: organizationId
+ *         required: true
+ *         schema:
+ *           type: string
+ *           format: uuid
+ *     requestBody:
+ *       required: true
+ *       content:
+ *         application/json:
+ *           schema:
+ *             type: object
+ *             required: [deletionId]
+ *             properties:
+ *               deletionId:
+ *                 type: string
+ *                 format: uuid
+ *     responses:
+ *       "200":
+ *         description: "{ done, subscriptions, pendingTopUps, refundedTopUps }"
+ *       "400":
+ *         description: Invalid ids.
+ *       "401":
+ *         description: Missing or invalid service signature.
+ */
+router.post("/organizations/:organizationId/close", async (req, res) => {
+  await OrganizationDeletionController.close(req, res);
+});
+
+/**
+ * @openapi
+ * /api/billing/organizations/{organizationId}/purge:
+ *   post:
+ *     tags: [Billing]
+ *     summary: Delete a deleted organization's billing records
+ *     description: Deletes licences, seats, connection licences, reservations and the credit ledger, keeping a tombstone of Stripe ids so late events are acked or refunded. Refused until billing is closed. Idempotent per deletion id.
+ *     operationId: purgeOrganizationBilling
+ *     parameters:
+ *       - in: path
+ *         name: organizationId
+ *         required: true
+ *         schema:
+ *           type: string
+ *           format: uuid
+ *     requestBody:
+ *       required: true
+ *       content:
+ *         application/json:
+ *           schema:
+ *             type: object
+ *             required: [deletionId]
+ *             properties:
+ *               deletionId:
+ *                 type: string
+ *                 format: uuid
+ *     responses:
+ *       "200":
+ *         description: "{ purged: true }"
+ *       "400":
+ *         description: Invalid ids.
+ *       "401":
+ *         description: Missing or invalid service signature.
+ *       "409":
+ *         description: BILLING_NOT_CLOSED.
+ */
+router.post("/organizations/:organizationId/purge", async (req, res) => {
+  await OrganizationDeletionController.purge(req, res);
 });
 
 export default router;

@@ -18,6 +18,7 @@ import {
 import { CreditService } from "./CreditService";
 import { KodusNotificationClient } from "./KodusNotificationClient";
 import { StripeService } from "./StripeService";
+import { organizationDeletion } from "./organizationDeletion";
 
 /** A declined/failed card is retried at most once per this window, so a bad
  *  card cannot be hammered on every debit sweep (every 5 minutes). */
@@ -229,9 +230,13 @@ export class AutoTopUpService {
           | "NO_PAYMENT_METHOD"
           | "INVALID_AMOUNT"
           | "INVALID_THRESHOLD"
-          | "INVALID_MONTHLY_LIMIT";
+          | "INVALID_MONTHLY_LIMIT"
+          | "ORGANIZATION_DELETING";
       }
   > {
+    if (await organizationDeletion.isFrozen(organizationId)) {
+      return { ok: false, code: "ORGANIZATION_DELETING" };
+    }
     const outcome = await AppDataSource.transaction(async (manager) => {
       const repo = manager.getRepository(OrganizationLicense);
       const license = await repo.findOne({
@@ -461,6 +466,8 @@ export class AutoTopUpService {
     for (const license of candidates) {
       try {
         if (!decideAutoTopUp(license, license.creditBalanceUsd)) continue;
+        if (await organizationDeletion.isFrozen(license.organizationId))
+          continue;
         const budget = await AutoTopUpBudgetService.stateOf(license);
         if (
           budget.monthlyRemainingUsd! < license.creditAutoTopUpAmountUsd! &&
@@ -526,6 +533,34 @@ export class AutoTopUpService {
     // charge that may already be captured. A key claimed before requests
     // were stored is replayed as that version sent it.
     const stored = license.creditAutoTopUpAttemptRequest;
+
+    // A deleting organization buys nothing new. An attempt whose request was
+    // stored may already be captured, so it still replays to its outcome;
+    // the deletion's close refunds it.
+    const replay =
+      stored?.key === idempotencyKey || isPreStoredRequestKey(idempotencyKey);
+    if (
+      !replay &&
+      (await organizationDeletion.isFrozen(license.organizationId))
+    ) {
+      await AppDataSource.getRepository(OrganizationLicense).update(
+        { id: license.id, creditAutoTopUpAttemptKey: idempotencyKey },
+        {
+          creditAutoTopUpAttemptKey: null,
+          creditAutoTopUpAttemptRequest: null,
+        },
+      );
+      clearCacheByPrefix("org-license");
+      console.log(
+        JSON.stringify({
+          message: "auto_topup_dropped_organization_deleting",
+          organizationId: license.organizationId,
+          licenseId: license.id,
+        }),
+      );
+      return { charged: false, reason: "ORGANIZATION_DELETING" };
+    }
+
     let prepare: () => Promise<Stripe.PaymentIntentCreateParams>;
     if (stored?.key === idempotencyKey) {
       prepare = async () => stored.params;
