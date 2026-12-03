@@ -72,6 +72,14 @@ jest.mock("./AutoTopUpBudgetService", () => ({
   },
 }));
 import { AutoTopUpBudgetService } from "./AutoTopUpBudgetService";
+const deleting = new Set<string>();
+jest.mock("./organizationDeletion", () => ({
+  organizationDeletion: {
+    isFrozen: jest.fn(async (organizationId: string) =>
+      deleting.has(organizationId),
+    ),
+  },
+}));
 
 import {
   AUTO_TOP_UP_PARKED_MESSAGE,
@@ -108,6 +116,7 @@ const license = (over: Record<string, unknown> = {}) => ({
 });
 
 beforeEach(() => {
+  deleting.clear();
   (AutoTopUpBudgetService.reserve as jest.Mock)
     .mockReset()
     .mockResolvedValue(true);
@@ -983,5 +992,82 @@ describe("failure bookkeeping on superseded attempts", () => {
       reason: "ATTEMPT_SUPERSEDED",
     });
     expect(KodusNotificationClient.notifyCreditsLow).not.toHaveBeenCalled();
+  });
+});
+
+describe("an organization being deleted", () => {
+  it("refuses new auto top-up settings", async () => {
+    deleting.add("org-1");
+    licenseRepo.findOne.mockResolvedValue(license());
+
+    const r = await AutoTopUpService.updateSettings("org-1", "team-1", {
+      enabled: true,
+      amountUsd: 50,
+    });
+
+    expect(r).toEqual({ ok: false, code: "ORGANIZATION_DELETING" });
+    expect(licenseRepo.save).not.toHaveBeenCalled();
+  });
+
+  it("drops a new attempt before Stripe: the key is released, nothing is charged, nobody is told", async () => {
+    deleting.add("org-1");
+    licenseRepo.findOne.mockResolvedValue(license());
+
+    const r = await AutoTopUpService.charge("lic-1");
+
+    expect(r).toEqual({ charged: false, reason: "ORGANIZATION_DELETING" });
+    expect(StripeService.autoTopUpRequest).not.toHaveBeenCalled();
+    expect(StripeService.createAutoTopUpIntent).not.toHaveBeenCalled();
+    expect(AutoTopUpBudgetService.reserve).not.toHaveBeenCalled();
+    expect(licenseUpdate).toHaveBeenCalledWith(
+      { id: "lic-1", creditAutoTopUpAttemptKey: KEY },
+      { creditAutoTopUpAttemptKey: null, creditAutoTopUpAttemptRequest: null },
+    );
+    expect(KodusNotificationClient.notifyCreditsLow).not.toHaveBeenCalled();
+  });
+
+  it("still replays an attempt already sent, so a captured charge settles (the close refunds it)", async () => {
+    deleting.add("org-1");
+    const sent = fakeRequest({ creditUsd: 50, chargeUsd: 53.5 });
+    licenseRepo.findOne.mockResolvedValue(
+      license({ creditAutoTopUpAttemptRequest: { key: KEY, params: sent } }),
+    );
+    (StripeService.createAutoTopUpIntent as jest.Mock).mockResolvedValueOnce({
+      id: "pi_same",
+      status: "succeeded",
+      amount: 5350,
+      currency: "usd",
+    });
+    (CreditService.applyPurchase as jest.Mock).mockResolvedValue({
+      applied: true,
+      balanceUsd: 53,
+    });
+
+    const r = await AutoTopUpService.charge("lic-1");
+
+    expect(r).toEqual({ charged: true, creditUsd: 50, balanceUsd: 53 });
+    expect(StripeService.createAutoTopUpIntent).toHaveBeenCalledWith(sent, KEY);
+  });
+
+  it("is skipped by the capped-wallet sweep", async () => {
+    deleting.add("org-gone");
+    const query = {
+      where: jest.fn().mockReturnThis(),
+      andWhere: jest.fn().mockReturnThis(),
+      orderBy: jest.fn().mockReturnThis(),
+      take: jest.fn().mockReturnThis(),
+      getMany: jest.fn(async () => [
+        license({ id: "lic-gone", organizationId: "org-gone" }),
+      ]),
+    };
+    (licenseRepo as any).createQueryBuilder = jest.fn(() => query);
+    const debit = jest.fn();
+    (CreditService as any).debit = debit;
+    (AutoTopUpService as any).resumeCursor = undefined;
+
+    await AutoTopUpService.resumeCappedWallets();
+
+    expect(AutoTopUpBudgetService.stateOf).not.toHaveBeenCalled();
+    expect(debit).not.toHaveBeenCalled();
   });
 });

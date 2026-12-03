@@ -83,12 +83,27 @@ jest.mock("./AutoTopUpBudgetService", () => ({
     release: jest.fn(async () => undefined),
   },
 }));
+jest.mock("./organizationDeletion", () => {
+  const { OrganizationDeletingError } = jest.requireActual(
+    "./OrganizationDeletionService",
+  );
+  return {
+    organizationDeletion: {
+      assertNotFrozen: jest.fn(async (organizationId: string) => {
+        if (organizationId === "org-deleting")
+          throw new OrganizationDeletingError();
+      }),
+    },
+  };
+});
 import { CreditService, decideNotification } from "./CreditService";
 import { AutoTopUpService } from "./AutoTopUpService";
 import { KodusNotificationClient } from "./KodusNotificationClient";
 import { clearCacheByPrefix } from "../config/utils/cache";
 import { CREDITS_LOW_THRESHOLD_USD } from "../config/creditPricing";
 import { CreditLedgerRepository } from "../repositories/CreditLedgerRepository";
+import { AppDataSource } from "../config/database";
+import { OrganizationDeletingError } from "./OrganizationDeletionService";
 
 const license = (over: Partial<Record<string, unknown>> = {}) => ({
   id: "lic-1",
@@ -113,6 +128,23 @@ beforeEach(() => {
   (clearCacheByPrefix as jest.Mock).mockClear();
   (AutoTopUpService.charge as jest.Mock).mockClear();
   autoTopUpDecision.value = false;
+});
+
+describe("debit — an organization being deleted", () => {
+  it("refuses before taking the wallet lock, and never claims a top-up", async () => {
+    (AppDataSource.transaction as jest.Mock).mockClear();
+
+    await expect(
+      CreditService.debit({
+        organizationId: "org-deleting",
+        teamId: "team-1",
+        entries: [{ usageKey: "u-1", amountUsd: 1 } as any],
+      }),
+    ).rejects.toBeInstanceOf(OrganizationDeletingError);
+
+    expect(AppDataSource.transaction).not.toHaveBeenCalled();
+    expect(AutoTopUpService.charge).not.toHaveBeenCalled();
+  });
 });
 
 describe("debit — auto top-up claim", () => {

@@ -16,6 +16,7 @@ import { OrganizationLicense } from "../entities/OrganizationLicense";
 import { ConnectionLicense } from "../entities/ConnectionLicense";
 import { ConnectionLicenseRepository } from "../repositories/ConnectionLicenseRepository";
 import { ConnectionLicenseService } from "./ConnectionLicenseService";
+import { organizationDeletion } from "./organizationDeletion";
 
 const stripe = new Stripe(process.env.STRIPE_SECRET_KEY || "");
 
@@ -102,6 +103,7 @@ export class StripeService {
     planType: PlanType = PlanType.TEAMS_MANAGED_LEGACY,
     connectionId?: string
   ): Promise<string | null> {
+    await organizationDeletion.assertNotFrozen(organizationId);
     const pool = await ConnectionLicenseService.resolve(
       organizationId,
       teamId,
@@ -293,6 +295,7 @@ export class StripeService {
     teamId: string,
     creditUsd: number
   ): Promise<string> {
+    await organizationDeletion.assertNotFrozen(organizationId);
     const priceId = getCreditsPriceId();
 
     const license = await OrganizationLicenseRepository.findOne({
@@ -371,6 +374,7 @@ export class StripeService {
     organizationId: string,
     teamId: string
   ): Promise<string> {
+    await organizationDeletion.assertNotFrozen(organizationId);
     const license = await OrganizationLicenseRepository.findOne({
       where: { organizationId, teamId },
     });
@@ -527,6 +531,9 @@ export class StripeService {
   }
 
   static async handleWebhookEvent(event: Stripe.Event): Promise<void> {
+    // A deleting or deleted organization's events: refunded or acked there.
+    if (await organizationDeletion.interceptWebhook(event)) return;
+
     switch (event.type) {
       case "checkout.session.completed":
         await this.handleCheckoutSessionCompleted(

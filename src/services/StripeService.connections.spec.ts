@@ -84,6 +84,13 @@ jest.mock("./KodusNotificationClient", () => ({
 }));
 jest.mock("./CreditService", () => ({ CreditService: {} }));
 jest.mock("./AutoTopUpService", () => ({ AutoTopUpService: {} }));
+// No organization in these tests is being deleted.
+jest.mock("./organizationDeletion", () => ({
+  organizationDeletion: {
+    assertNotFrozen: jest.fn(async () => undefined),
+    interceptWebhook: jest.fn(async () => false),
+  },
+}));
 
 import { CheckoutRetryError, StripeService } from "./StripeService";
 import { ConnectionLicenseService } from "./ConnectionLicenseService";

@@ -12,13 +12,15 @@ import {
 } from "../config/utils/serviceToken";
 
 /**
- * The `/credits/*` routes move money and the `/connections*` routes decide
- * which Git connection a subscription applies to; both take the tenant from
- * the request, so the ONLY thing standing in front of them is one line each
- * in subscription.routes.ts:
+ * The `/credits/*` routes move money, the `/connections*` routes decide
+ * which Git connection a subscription applies to, and the `/organizations/*`
+ * routes cancel and delete an organization's billing; all take the tenant
+ * from the request, so the ONLY thing standing in front of them is one line
+ * each in subscription.routes.ts:
  *
  *     router.use("/credits", requireServiceToken);
  *     router.use("/connections", requireServiceToken);
+ *     router.use("/organizations", requireServiceToken);
  *
  * A unit test of the middleware cannot see those lines. Delete one, or let a
  * route-grouping refactor register a route above it, and every unit test
@@ -35,6 +37,19 @@ import {
  */
 jest.mock("../controllers/SubscriptionController", () => ({
   SubscriptionController: new Proxy(
+    {},
+    {
+      get:
+        () =>
+        async (_req: express.Request, res: express.Response): Promise<void> => {
+          res.status(200).json({ stub: true });
+        },
+    },
+  ),
+}));
+
+jest.mock("../controllers/OrganizationDeletionController", () => ({
+  OrganizationDeletionController: new Proxy(
     {},
     {
       get:
@@ -90,6 +105,16 @@ const GUARDED: Array<{ prefix: string; floor: number; expected: string[] }> = [
       "GET /connections",
       "POST /connections/primary",
       "POST /connections/release",
+    ],
+  },
+  {
+    prefix: "/organizations",
+    floor: 4,
+    expected: [
+      "GET /organizations/:organizationId/deletion-preview",
+      "POST /organizations/:organizationId/close",
+      "POST /organizations/:organizationId/freeze",
+      "POST /organizations/:organizationId/purge",
     ],
   },
 ];
