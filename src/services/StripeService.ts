@@ -864,11 +864,203 @@ export class StripeService {
       throw new Error("Organização não encontrada ou sem assinatura ativa");
     }
 
+    const configuration = await this.resolvePortalConfiguration(
+      license.stripeCustomerId,
+      license.stripeSubscriptionId
+    );
+
     const session = await stripe.billingPortal.sessions.create({
       customer: license.stripeCustomerId,
       return_url: `${process.env.FRONTEND_URL}/subscription`,
+      ...(configuration ? { configuration } : {}),
     });
 
     return session.url;
   }
+
+  /** Price id -> portal configuration id, resolved once per process. */
+  private static portalConfigByPrice = new Map<string, Promise<string>>();
+
+  /** Test hook: forget every resolved portal configuration. */
+  static resetPortalConfigurationCache(): void {
+    this.portalConfigByPrice.clear();
+  }
+
+  /**
+   * The portal configuration that lets this customer change the quantity of
+   * their own plan. A configuration may list only one price per product and
+   * interval, and every plan is a price of the same product, so each price
+   * gets its own configuration, tagged with `PORTAL_CONFIG_PRICE_METADATA`.
+   * Undefined (the account default) whenever anything is missing or fails:
+   * the customer always reaches the portal.
+   */
+  static async resolvePortalConfiguration(
+    customerId: string,
+    subscriptionId?: string | null
+  ): Promise<string | undefined> {
+    try {
+      const price = await this.findPortalPrice(customerId, subscriptionId);
+      if (!price) return undefined;
+
+      let pending = this.portalConfigByPrice.get(price.id);
+      if (!pending) {
+        pending = this.findOrCreatePortalConfiguration(price);
+        this.portalConfigByPrice.set(price.id, pending);
+        // A failure is not cached: the next session tries again.
+        pending.catch(() => this.portalConfigByPrice.delete(price.id));
+      }
+      return await pending;
+    } catch (err) {
+      console.error(
+        "Could not resolve a portal configuration; using the default",
+        err
+      );
+      return undefined;
+    }
+  }
+
+  /** The price of the customer's live subscription, if it can be listed in a
+   *  portal configuration (an active, non-inline price). */
+  private static async findPortalPrice(
+    customerId: string,
+    subscriptionId?: string | null
+  ): Promise<Stripe.Price | undefined> {
+    let subscription: Stripe.Subscription | undefined;
+
+    if (subscriptionId) {
+      const own = await stripe.subscriptions.retrieve(subscriptionId);
+      if (
+        PORTAL_SUBSCRIPTION_STATUSES.includes(own.status) &&
+        stripeId(own.customer) === customerId
+      ) {
+        subscription = own;
+      }
+    }
+
+    if (!subscription) {
+      const { data } = await stripe.subscriptions.list({
+        customer: customerId,
+        status: "all",
+        limit: 20,
+      });
+      subscription = data.find((s) =>
+        PORTAL_SUBSCRIPTION_STATUSES.includes(s.status)
+      );
+    }
+
+    // Inline (price_data) and archived prices are inactive, and Stripe
+    // refuses them in a configuration: those customers get the default.
+    const price = subscription?.items.data[0]?.price;
+    return price?.active ? price : undefined;
+  }
+
+  private static async findOrCreatePortalConfiguration(
+    price: Stripe.Price
+  ): Promise<string> {
+    for await (const config of stripe.billingPortal.configurations.list({
+      active: true,
+      limit: 100,
+    })) {
+      if (config.metadata?.[PORTAL_CONFIG_PRICE_METADATA] === price.id) {
+        return config.id;
+      }
+    }
+
+    const defaults = await this.defaultPortalConfiguration();
+    const product = stripeId(price.product);
+
+    const created = await stripe.billingPortal.configurations.create({
+      business_profile: compact({
+        headline: defaults?.business_profile.headline,
+        privacy_policy_url: defaults?.business_profile.privacy_policy_url,
+        terms_of_service_url: defaults?.business_profile.terms_of_service_url,
+      }),
+      ...(defaults?.default_return_url
+        ? { default_return_url: defaults.default_return_url }
+        : {}),
+      features: {
+        customer_update: defaults
+          ? {
+              enabled: defaults.features.customer_update.enabled,
+              allowed_updates: defaults.features.customer_update.allowed_updates,
+            }
+          : {
+              enabled: true,
+              allowed_updates: ["name", "email", "address", "phone"],
+            },
+        invoice_history: {
+          enabled: defaults?.features.invoice_history.enabled ?? true,
+        },
+        payment_method_update: {
+          enabled: defaults?.features.payment_method_update.enabled ?? true,
+        },
+        subscription_cancel: defaults
+          ? {
+              enabled: defaults.features.subscription_cancel.enabled,
+              mode: defaults.features.subscription_cancel.mode,
+              proration_behavior:
+                defaults.features.subscription_cancel.proration_behavior,
+              cancellation_reason: {
+                enabled:
+                  defaults.features.subscription_cancel.cancellation_reason
+                    .enabled,
+                options:
+                  defaults.features.subscription_cancel.cancellation_reason
+                    .options,
+              },
+            }
+          : { enabled: true, mode: "at_period_end", proration_behavior: "none" },
+        subscription_update: {
+          enabled: true,
+          default_allowed_updates: ["quantity"],
+          proration_behavior: "always_invoice",
+          products: [
+            {
+              product,
+              prices: [price.id],
+              adjustable_quantity: { enabled: true, minimum: 1 },
+            } as Stripe.BillingPortal.ConfigurationCreateParams.Features.SubscriptionUpdate.Product,
+          ],
+        },
+      },
+      metadata: { [PORTAL_CONFIG_PRICE_METADATA]: price.id },
+    });
+
+    return created.id;
+  }
+
+  /** The account's default configuration, whose other features each
+   *  per-price configuration copies. Undefined if it cannot be read. */
+  private static async defaultPortalConfiguration(): Promise<
+    Stripe.BillingPortal.Configuration | undefined
+  > {
+    try {
+      const { data } = await stripe.billingPortal.configurations.list({
+        is_default: true,
+        limit: 1,
+      });
+      return data[0];
+    } catch (err) {
+      console.error("Could not read the default portal configuration", err);
+      return undefined;
+    }
+  }
 }
+
+/** Metadata key that tags a portal configuration with the price it serves. */
+export const PORTAL_CONFIG_PRICE_METADATA = "kodus_price_id";
+
+const PORTAL_SUBSCRIPTION_STATUSES: Stripe.Subscription.Status[] = [
+  "active",
+  "trialing",
+  "past_due",
+];
+
+const stripeId = (value: string | { id: string }): string =>
+  typeof value === "string" ? value : value.id;
+
+/** Drops null/undefined fields (Stripe rejects explicit nulls on create). */
+const compact = <T extends Record<string, unknown>>(obj: T) =>
+  Object.fromEntries(
+    Object.entries(obj).filter(([, v]) => v !== null && v !== undefined)
+  ) as { [K in keyof T]?: NonNullable<T[K]> };
