@@ -23,7 +23,7 @@ import { In, IsNull } from "typeorm";
 import { OrganizationLicenseService } from "./OrganizationLicenseService";
 
 /** Who the user status log names for seats released by a Stripe quantity change. */
-const SEAT_CHANGE_EDITOR = { email: "", userId: "Stripe seat change" };
+const SEAT_CHANGE_EDITOR = { email: "system@kodus.ai", userId: "" };
 
 const stripe = new Stripe(process.env.STRIPE_SECRET_KEY || "");
 

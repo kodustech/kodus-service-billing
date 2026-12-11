@@ -203,7 +203,7 @@ describe("seats released when the paid quantity drops", () => {
       ["w4", "inactive"],
     ]);
     expect([organizationId, teamId]).toEqual(["org-1", "team-1"]);
-    expect(editedBy).toEqual({ email: "", userId: "Stripe seat change" });
+    expect(editedBy).toEqual({ email: "system@kodus.ai", userId: "" });
     expect(userName).toBe("Stripe seat change");
   });
 
