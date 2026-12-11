@@ -16,6 +16,14 @@ import { OrganizationLicense } from "../entities/OrganizationLicense";
 import { ConnectionLicense } from "../entities/ConnectionLicense";
 import { ConnectionLicenseRepository } from "../repositories/ConnectionLicenseRepository";
 import { ConnectionLicenseService } from "./ConnectionLicenseService";
+import { PortalConfigurationService } from "./PortalConfigurationService";
+import { UserLicenseRepository } from "../repositories/UserLicenseRepository";
+import { LicenseStatus } from "../entities/UserLicense";
+import { In, IsNull } from "typeorm";
+import { OrganizationLicenseService } from "./OrganizationLicenseService";
+
+/** Who the user status log names for seats released by a Stripe quantity change. */
+const SEAT_CHANGE_EDITOR = { email: "system@kodus.ai", userId: "" };
 
 const stripe = new Stripe(process.env.STRIPE_SECRET_KEY || "");
 
@@ -831,10 +839,76 @@ export class StripeService {
 
     if (lineItems.data.length > 0) {
       license.totalLicenses = lineItems.data[0].quantity || 0;
+      await this.releaseExcessSeats(owner, subscription.id);
     }
 
     await this.saveOwner(owner);
     this.notifyOwnerPlan(owner);
+  }
+
+  /**
+   * Seats can now be lowered in the customer portal. When the paid quantity
+   * drops below the licence's active seats, the most recently assigned ones
+   * are deactivated so active seats never exceed what is paid for. Scoped to
+   * this licence's own pool; a retried webhook finds nothing left to release.
+   */
+  private static async releaseExcessSeats(
+    owner: SubscriptionOwner,
+    subscriptionId: string
+  ): Promise<void> {
+    const license = owner.license;
+    const scope =
+      owner.kind === "workspace"
+        ? { organizationLicenseId: license.id, connectionLicenseId: IsNull() }
+        : { connectionLicenseId: license.id };
+
+    const active = await UserLicenseRepository.find({
+      where: { ...scope, licenseStatus: LicenseStatus.ACTIVE },
+      order: { assignedAt: "DESC", createdAt: "DESC" },
+    });
+
+    const excess = active.length - license.totalLicenses;
+    if (excess <= 0) return;
+
+    const released = active.slice(0, excess).map((seat) => seat.id);
+    await UserLicenseRepository.update(
+      { id: In(released), licenseStatus: LicenseStatus.ACTIVE },
+      { licenseStatus: LicenseStatus.INACTIVE }
+    );
+    license.assignedLicenses = active.length - released.length;
+
+    // The released seats reach kodus-ai's user status log like any other
+    // seat change; a failure there never fails the webhook.
+    const releasedSeats = active
+      .slice(0, excess)
+      .map((seat) => ({ ...seat, licenseStatus: LicenseStatus.INACTIVE }));
+    try {
+      OrganizationLicenseService.notifyUserStatusChanges(
+        releasedSeats,
+        license.organizationId,
+        license.teamId,
+        SEAT_CHANGE_EDITOR,
+        "Stripe seat change"
+      ).catch((err) =>
+        console.error("Could not log the released seats' status", err)
+      );
+    } catch (err) {
+      console.error("Could not log the released seats' status", err);
+    }
+
+    console.log(
+      JSON.stringify({
+        message: "subscription_seats_released",
+        subscriptionId,
+        licenceKind: owner.kind,
+        licenseId: license.id,
+        organizationId: license.organizationId,
+        teamId: license.teamId,
+        totalLicenses: license.totalLicenses,
+        activeBefore: active.length,
+        releasedSeatIds: released,
+      })
+    );
   }
 
   private static async handleSubscriptionCanceled(
@@ -864,9 +938,39 @@ export class StripeService {
       throw new Error("Organização não encontrada ou sem assinatura ativa");
     }
 
+    const customer = license.stripeCustomerId;
+    const return_url = `${process.env.FRONTEND_URL}/subscription`;
+
+    const configuration = await PortalConfigurationService.resolve(
+      customer,
+      license.stripeSubscriptionId
+    );
+
+    if (configuration) {
+      try {
+        const session = await stripe.billingPortal.sessions.create({
+          customer,
+          return_url,
+          configuration: configuration.id,
+        });
+        return session.url;
+      } catch (err) {
+        // A cached configuration may since have been deactivated or
+        // changed in Stripe: forget it and open the default portal.
+        PortalConfigurationService.forget(configuration.key);
+        console.error(
+          JSON.stringify({
+            message: "portal_session_configuration_rejected",
+            configurationId: configuration.id,
+            error: err instanceof Error ? err.message : String(err),
+          })
+        );
+      }
+    }
+
     const session = await stripe.billingPortal.sessions.create({
-      customer: license.stripeCustomerId,
-      return_url: `${process.env.FRONTEND_URL}/subscription`,
+      customer,
+      return_url,
     });
 
     return session.url;
