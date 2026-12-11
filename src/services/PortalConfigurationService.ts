@@ -1,14 +1,12 @@
 import Stripe from "stripe";
 import { createHash } from "crypto";
-import catalog from "../data/planCatalog.json";
-import { listPlanPriceEntries } from "../config/planPricing";
 
 const stripe = new Stripe(process.env.STRIPE_SECRET_KEY || "");
 
-/** Metadata key that tags a portal configuration with the prices (and their
- *  seat minimums) it serves. Its value is `portalConfigurationKey()`. */
+/** Metadata key that tags a portal configuration with the prices it serves.
+ *  Its value is `portalConfigurationKey()`. */
 export const PORTAL_CONFIG_KEY_METADATA = "kodus_portal_key";
-/** Readable list of the configuration's `price:minimum` pairs (informative). */
+/** Readable list of the configuration's price ids (informative). */
 export const PORTAL_CONFIG_PRICES_METADATA = "kodus_portal_prices";
 
 /** Stripe accepts at most this many products in `subscription_update`. */
@@ -20,41 +18,21 @@ const LIVE_STATUSES: Stripe.Subscription.Status[] = [
   "past_due",
 ];
 
-type CatalogEntry = { id: string; aliases?: string[]; minimumSeats?: number };
-
 /** One price the portal lets the customer change the quantity of. */
 export type PortalPrice = {
   id: string;
   product: string;
   interval: string;
-  minimum: number;
 };
 
 /** A resolved configuration, and the cache key to forget if it goes stale. */
 export type PortalConfiguration = { id: string; key: string };
 
 /**
- * The plan's seat floor (`minimumSeats` in the plan catalog) for a price,
- * found through the plan the price is configured for; 1 for any price that
- * is not a catalog plan's.
- */
-export function minimumSeatsForPrice(priceId: string): number {
-  const planType = listPlanPriceEntries().find(
-    (entry) => entry.priceId === priceId
-  )?.planType;
-  if (!planType) return 1;
-  const plan = (catalog as { plans: CatalogEntry[] }).plans.find(
-    (entry) => entry.id === planType || entry.aliases?.includes(planType)
-  );
-  const minimum = plan?.minimumSeats;
-  return typeof minimum === "number" && minimum >= 1 ? minimum : 1;
-}
-
-/**
  * The prices one portal configuration can hold for this customer, from the
  * customer's live subscriptions. A configuration may list one price per
- * product and interval, and one seat minimum per product, so a price that
- * collides with one already kept is left out. The subscription the portal was
+ * product and interval, so a price that collides with one already kept is
+ * left out. The subscription the portal was
  * opened for goes first, so its prices win every collision. At most
  * `PORTAL_MAX_PRODUCTS` products.
  */
@@ -86,13 +64,11 @@ export function selectPortalPrices(
         product:
           typeof price.product === "string" ? price.product : price.product.id,
         interval: `${price.recurring.interval_count}/${price.recurring.interval}`,
-        minimum: minimumSeatsForPrice(price.id),
       };
 
       const sameProduct = kept.filter((p) => p.product === candidate.product);
       const collides = sameProduct.some(
-        (p) =>
-          p.interval === candidate.interval || p.minimum !== candidate.minimum
+        (p) => p.interval === candidate.interval
       );
       if (collides) continue;
       if (!sameProduct.length && products.size >= PORTAL_MAX_PRODUCTS) continue;
@@ -105,10 +81,10 @@ export function selectPortalPrices(
   return kept;
 }
 
-/** The identity of a configuration: its prices and their minimums. */
+/** The identity of a configuration: its set of prices. */
 export function portalConfigurationKey(prices: PortalPrice[]): string {
   const canonical = prices
-    .map((p) => `${p.id}:${p.minimum}`)
+    .map((p) => p.id)
     .sort()
     .join(",");
   return createHash("sha256").update(canonical).digest("hex").slice(0, 40);
@@ -191,7 +167,8 @@ export class PortalConfigurationService {
         products.push({
           product: price.product,
           prices: [price.id],
-          adjustable_quantity: { enabled: true, minimum: price.minimum },
+          // We sell from one seat: the portal never enforces a higher floor.
+          adjustable_quantity: { enabled: true, minimum: 1 },
         } as Stripe.BillingPortal.ConfigurationCreateParams.Features.SubscriptionUpdate.Product);
       }
     }
@@ -242,7 +219,7 @@ export class PortalConfigurationService {
       metadata: {
         [PORTAL_CONFIG_KEY_METADATA]: key,
         [PORTAL_CONFIG_PRICES_METADATA]: prices
-          .map((p) => `${p.id}:${p.minimum}`)
+          .map((p) => p.id)
           .join(",")
           .slice(0, 500),
       },

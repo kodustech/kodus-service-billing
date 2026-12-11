@@ -2,14 +2,13 @@ import "reflect-metadata";
 
 /**
  * Every plan is a price of the same product, and a portal configuration may
- * list one price per product and interval (and one seat minimum per product),
- * so the default configuration cannot let every customer change their
+ * list one price per product and interval, so the default configuration cannot let every customer change their
  * quantity. The portal is opened with a configuration built from the
  * customer's live subscriptions. These pin:
  *
- *   · the configuration holds the customer's prices, with each plan's floor;
+ *   · the configuration holds the customer's prices, adjustable from 1 seat;
  *   · colliding prices keep the one of the licence the portal was opened for;
- *   · an existing configuration with the same prices and minimums is reused;
+ *   · an existing configuration with the same prices is reused;
  *   · the session opens with the default configuration on every failure,
  *     including a cached configuration Stripe no longer accepts.
  *
@@ -35,18 +34,6 @@ jest.mock("stripe", () =>
   })),
 );
 
-// Teams (catalog floor 5) is sold monthly and annually; managed plans are not
-// in the catalog (floor 1).
-jest.mock("../config/planPricing", () => ({
-  getPriceIdForPlan: jest.fn(),
-  getPlanTypeByPriceId: jest.fn(),
-  listPlanPriceEntries: () => [
-    { planType: "teams_byok", priceId: "price_teams_monthly" },
-    { planType: "teams_byok_annual", priceId: "price_teams_annual" },
-    { planType: "teams_managed", priceId: "price_managed_monthly" },
-  ],
-}));
-
 const mockLicenseRepo = { findOne: jest.fn() };
 jest.mock("../repositories/OrganizationLicenseRepository", () => ({
   OrganizationLicenseRepository: mockLicenseRepo,
@@ -63,7 +50,6 @@ import { StripeService } from "./StripeService";
 import {
   PORTAL_CONFIG_KEY_METADATA,
   PortalConfigurationService,
-  minimumSeatsForPrice,
   portalConfigurationKey,
 } from "./PortalConfigurationService";
 
@@ -161,17 +147,8 @@ const createdProducts = (i = 0) =>
   mockStripe.configurationsCreate.mock.calls[i][0].features.subscription_update
     .products;
 
-describe("plan floor", () => {
-  it("takes the minimum from the plan catalog, through the price's plan", () => {
-    expect(minimumSeatsForPrice("price_teams_monthly")).toBe(5);
-    expect(minimumSeatsForPrice("price_teams_annual")).toBe(5);
-    expect(minimumSeatsForPrice("price_managed_monthly")).toBe(1);
-    expect(minimumSeatsForPrice("price_unknown")).toBe(1);
-  });
-});
-
 describe("portal configuration from the customer's subscriptions", () => {
-  it("creates a quantity-only configuration with the plan's floor", async () => {
+  it("creates a quantity-only configuration adjustable from 1 seat", async () => {
     setSubscriptions(subscription("sub_workspace", [price("price_teams_monthly")]));
 
     await expect(openPortal()).resolves.toBe("https://portal");
@@ -185,7 +162,7 @@ describe("portal configuration from the customer's subscriptions", () => {
         {
           product: PRODUCT,
           prices: ["price_teams_monthly"],
-          adjustable_quantity: { enabled: true, minimum: 5 },
+          adjustable_quantity: { enabled: true, minimum: 1 },
         },
       ],
     });
@@ -194,17 +171,6 @@ describe("portal configuration from the customer's subscriptions", () => {
       customer: CUSTOMER,
       return_url: expect.any(String),
       configuration: "bpc_new_1",
-    });
-  });
-
-  it("uses a floor of 1 for a price that is not a catalog plan's", async () => {
-    setSubscriptions(subscription("sub_workspace", [price("price_custom")]));
-
-    await openPortal();
-
-    expect(createdProducts()[0].adjustable_quantity).toEqual({
-      enabled: true,
-      minimum: 1,
     });
   });
 
@@ -241,7 +207,7 @@ describe("portal configuration from the customer's subscriptions", () => {
       {
         product: PRODUCT,
         prices: ["price_teams_monthly", "price_teams_annual"],
-        adjustable_quantity: { enabled: true, minimum: 5 },
+        adjustable_quantity: { enabled: true, minimum: 1 },
       },
       {
         product: "prod_addon",
@@ -264,23 +230,6 @@ describe("portal configuration from the customer's subscriptions", () => {
       {
         product: PRODUCT,
         prices: ["price_teams_monthly"],
-        adjustable_quantity: { enabled: true, minimum: 5 },
-      },
-    ]);
-  });
-
-  it("leaves out a price of the same product whose floor differs", async () => {
-    setSubscriptions(
-      subscription("sub_workspace", [price("price_managed_monthly")]),
-      subscription("sub_connection", [price("price_teams_annual", { interval: "year" })]),
-    );
-
-    await openPortal();
-
-    expect(createdProducts()).toEqual([
-      {
-        product: PRODUCT,
-        prices: ["price_managed_monthly"],
         adjustable_quantity: { enabled: true, minimum: 1 },
       },
     ]);
@@ -298,7 +247,7 @@ describe("portal configuration from the customer's subscriptions", () => {
     expect(createdProducts()).toHaveLength(10);
   });
 
-  it("reuses a configuration with the same prices and minimums", async () => {
+  it("reuses a configuration with the same prices", async () => {
     setSubscriptions(subscription("sub_workspace", [price("price_teams_monthly")]));
     await openPortal();
     const key =
@@ -313,13 +262,12 @@ describe("portal configuration from the customer's subscriptions", () => {
     expect(configs.filter((c) => c.metadata[PORTAL_CONFIG_KEY_METADATA] === key)).toHaveLength(1);
   });
 
-  it("does not reuse a configuration of the same price with another minimum", async () => {
-    // Same price with a floor of 1, as built before the plan floor.
+  it("reuses a configuration tagged with the same price set", async () => {
     configs.push({
-      id: "bpc_old",
+      id: "bpc_existing",
       metadata: {
         [PORTAL_CONFIG_KEY_METADATA]: portalConfigurationKey([
-          { id: "price_teams_monthly", product: PRODUCT, interval: "1/month", minimum: 1 },
+          { id: "price_teams_monthly", product: PRODUCT, interval: "1/month" },
         ]),
       },
     });
@@ -327,8 +275,8 @@ describe("portal configuration from the customer's subscriptions", () => {
 
     await openPortal();
 
-    expect(mockStripe.configurationsCreate).toHaveBeenCalledTimes(1);
-    expect(sessionParams().configuration).toBe("bpc_new_1");
+    expect(mockStripe.configurationsCreate).not.toHaveBeenCalled();
+    expect(sessionParams().configuration).toBe("bpc_existing");
   });
 
   it("gives a different price set a different configuration", async () => {
