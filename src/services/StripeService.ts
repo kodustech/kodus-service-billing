@@ -20,6 +20,10 @@ import { PortalConfigurationService } from "./PortalConfigurationService";
 import { UserLicenseRepository } from "../repositories/UserLicenseRepository";
 import { LicenseStatus } from "../entities/UserLicense";
 import { In, IsNull } from "typeorm";
+import { OrganizationLicenseService } from "./OrganizationLicenseService";
+
+/** Who the user status log names for seats released by a Stripe quantity change. */
+const SEAT_CHANGE_EDITOR = { email: "", userId: "Stripe seat change" };
 
 const stripe = new Stripe(process.env.STRIPE_SECRET_KEY || "");
 
@@ -872,6 +876,25 @@ export class StripeService {
       { licenseStatus: LicenseStatus.INACTIVE }
     );
     license.assignedLicenses = active.length - released.length;
+
+    // The released seats reach kodus-ai's user status log like any other
+    // seat change; a failure there never fails the webhook.
+    const releasedSeats = active
+      .slice(0, excess)
+      .map((seat) => ({ ...seat, licenseStatus: LicenseStatus.INACTIVE }));
+    try {
+      OrganizationLicenseService.notifyUserStatusChanges(
+        releasedSeats,
+        license.organizationId,
+        license.teamId,
+        SEAT_CHANGE_EDITOR,
+        "Stripe seat change"
+      ).catch((err) =>
+        console.error("Could not log the released seats' status", err)
+      );
+    } catch (err) {
+      console.error("Could not log the released seats' status", err);
+    }
 
     console.log(
       JSON.stringify({

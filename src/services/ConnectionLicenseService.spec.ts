@@ -349,6 +349,7 @@ describe("ConnectionLicenseService.bindPrimary / release", () => {
         organizationLicenseId: "lic-1",
         connectionLicenseId: null,
         licenseStatus: LicenseStatus.INACTIVE,
+        assignedAt: new Date(2026, 0, 1),
       },
       {
         id: "s-b-2",
@@ -365,6 +366,10 @@ describe("ConnectionLicenseService.bindPrimary / release", () => {
       seats.map((s) => [s.id, s.connectionLicenseId, s.licenseStatus]),
     ).toEqual([["s-ws-2", null, LicenseStatus.ACTIVE]]);
     expect(w.assignedLicenses).toBe(1);
+    // Reactivated now, so a later seat release orders it as the newest.
+    expect(seats[0].assignedAt.getTime()).toBeGreaterThan(
+      new Date(2026, 0, 1).getTime(),
+    );
   });
 
   describe("seats of an unbilled licence when its connection becomes the primary", () => {

@@ -4,7 +4,8 @@ import "reflect-metadata";
  * Seats can be lowered in the customer portal. When a subscription update
  * drops the paid quantity below the licence's active seats, the most recently
  * assigned seats are deactivated, only in that licence's pool, and a retried
- * webhook changes nothing more.
+ * webhook changes nothing more. The released seats reach kodus-ai's user
+ * status log, and a failure there never fails the webhook.
  *
  * Stripe and the database are fully mocked.
  */
@@ -72,6 +73,12 @@ jest.mock("./KodusNotificationClient", () => ({
 }));
 jest.mock("./CreditService", () => ({ CreditService: {} }));
 jest.mock("./AutoTopUpService", () => ({ AutoTopUpService: {} }));
+const mockNotifyStatus = jest.fn();
+jest.mock("./OrganizationLicenseService", () => ({
+  OrganizationLicenseService: {
+    notifyUserStatusChanges: (...args: unknown[]) => mockNotifyStatus(...args),
+  },
+}));
 
 import { StripeService } from "./StripeService";
 
@@ -97,6 +104,8 @@ const active = () =>
 
 beforeEach(() => {
   jest.spyOn(console, "log").mockImplementation(() => undefined);
+  jest.spyOn(console, "error").mockImplementation(() => undefined);
+  mockNotifyStatus.mockReset().mockResolvedValue(undefined);
   workspaces.length = 0;
   connections.length = 0;
   seats.length = 0;
@@ -179,5 +188,51 @@ describe("seats released when the paid quantity drops", () => {
     await update("sub_ws");
 
     expect(mockSeatUpdate).not.toHaveBeenCalled();
+  });
+
+  it("logs each released seat as inactive in kodus-ai's user status log", async () => {
+    mockQuantity = 2;
+
+    await update("sub_ws");
+
+    expect(mockNotifyStatus).toHaveBeenCalledTimes(1);
+    const [released, organizationId, teamId, editedBy, userName] =
+      mockNotifyStatus.mock.calls[0];
+    expect(released.map((s: any) => [s.git_id, s.licenseStatus]).sort()).toEqual([
+      ["w3", "inactive"],
+      ["w4", "inactive"],
+    ]);
+    expect([organizationId, teamId]).toEqual(["org-1", "team-1"]);
+    expect(editedBy).toEqual({ email: "", userId: "Stripe seat change" });
+    expect(userName).toBe("Stripe seat change");
+  });
+
+  it("logs nothing when no seat is released", async () => {
+    mockQuantity = 4;
+
+    await update("sub_ws");
+    expect(mockNotifyStatus).not.toHaveBeenCalled();
+  });
+
+  it("still applies the update when the status log rejects", async () => {
+    mockNotifyStatus.mockRejectedValue(new Error("log down"));
+    mockQuantity = 2;
+
+    await expect(update("sub_ws")).resolves.not.toThrow();
+    await new Promise((r) => setImmediate(r));
+
+    expect(active()).toEqual(["c1", "c2", "other", "w1", "w2"]);
+    expect(workspaces[0].totalLicenses).toBe(2);
+    expect(console.error).toHaveBeenCalled();
+  });
+
+  it("still applies the update when the status log throws synchronously", async () => {
+    mockNotifyStatus.mockImplementation(() => {
+      throw new Error("no secret");
+    });
+    mockQuantity = 2;
+
+    await expect(update("sub_ws")).resolves.not.toThrow();
+    expect(active()).toEqual(["c1", "c2", "other", "w1", "w2"]);
   });
 });

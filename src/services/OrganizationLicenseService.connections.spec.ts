@@ -93,6 +93,48 @@ beforeEach(() => {
 });
 
 describe("seats per Git connection", () => {
+  it("dates a reactivated seat now, and leaves a deactivated seat's date alone", async () => {
+    resolve.mockResolvedValue({ workspace: { ...workspace }, connection: null });
+    const first = new Date(2026, 0, 1);
+    seats.push(
+      {
+        id: "s-1",
+        git_id: "1",
+        git_tool: GitTool.GITHUB,
+        organizationLicenseId: "lic-1",
+        connectionLicenseId: null,
+        licenseStatus: LicenseStatus.INACTIVE,
+        assignedAt: first,
+      },
+      {
+        id: "s-2",
+        git_id: "2",
+        git_tool: GitTool.GITHUB,
+        organizationLicenseId: "lic-1",
+        connectionLicenseId: null,
+        licenseStatus: LicenseStatus.ACTIVE,
+        assignedAt: first,
+      },
+    );
+
+    const result = await OrganizationLicenseService.assignLicensesToUsers(
+      "org-1",
+      "team-1",
+      [
+        { gitId: "1", gitTool: GitTool.GITHUB, licenseStatus: LicenseStatus.ACTIVE },
+        { gitId: "2", gitTool: GitTool.GITHUB, licenseStatus: LicenseStatus.INACTIVE },
+      ],
+    );
+
+    expect(result.failed).toEqual([]);
+    expect(seats[0]).toMatchObject({ licenseStatus: LicenseStatus.ACTIVE });
+    expect(seats[0].assignedAt.getTime()).toBeGreaterThan(first.getTime());
+    expect(seats[1]).toMatchObject({
+      licenseStatus: LicenseStatus.INACTIVE,
+      assignedAt: first,
+    });
+  });
+
   it("takes a seat from the named connection's pool, recording its host", async () => {
     const connection = gitlabConnection();
     resolve.mockResolvedValue({ workspace: { ...workspace }, connection });
