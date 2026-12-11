@@ -2,18 +2,20 @@ import "reflect-metadata";
 
 /**
  * Every plan is a price of the same product, and a portal configuration may
- * list only one price per product and interval, so the default configuration
- * cannot let every customer change their quantity. Each price gets its own
- * configuration, tagged with its price id and reused. These pin:
+ * list one price per product and interval (and one seat minimum per product),
+ * so the default configuration cannot let every customer change their
+ * quantity. The portal is opened with a configuration built from the
+ * customer's live subscriptions. These pin:
  *
- *   · the configuration matches the price of the customer's subscription;
- *   · an existing tagged configuration is reused, and cached per process;
- *   · the session opens with the default configuration on every failure.
+ *   · the configuration holds the customer's prices, with each plan's floor;
+ *   · colliding prices keep the one of the licence the portal was opened for;
+ *   · an existing configuration with the same prices and minimums is reused;
+ *   · the session opens with the default configuration on every failure,
+ *     including a cached configuration Stripe no longer accepts.
  *
  * Stripe is fully mocked: nothing here reaches the API.
  */
 const mockStripe = {
-  subscriptionsRetrieve: jest.fn(),
   subscriptionsList: jest.fn(),
   configurationsList: jest.fn(),
   configurationsCreate: jest.fn(),
@@ -22,10 +24,7 @@ const mockStripe = {
 
 jest.mock("stripe", () =>
   jest.fn().mockImplementation(() => ({
-    subscriptions: {
-      retrieve: mockStripe.subscriptionsRetrieve,
-      list: mockStripe.subscriptionsList,
-    },
+    subscriptions: { list: mockStripe.subscriptionsList },
     billingPortal: {
       configurations: {
         list: mockStripe.configurationsList,
@@ -36,30 +35,64 @@ jest.mock("stripe", () =>
   })),
 );
 
+// Teams (catalog floor 5) is sold monthly and annually; managed plans are not
+// in the catalog (floor 1).
+jest.mock("../config/planPricing", () => ({
+  getPriceIdForPlan: jest.fn(),
+  getPlanTypeByPriceId: jest.fn(),
+  listPlanPriceEntries: () => [
+    { planType: "teams_byok", priceId: "price_teams_monthly" },
+    { planType: "teams_byok_annual", priceId: "price_teams_annual" },
+    { planType: "teams_managed", priceId: "price_managed_monthly" },
+  ],
+}));
+
 const mockLicenseRepo = { findOne: jest.fn() };
 jest.mock("../repositories/OrganizationLicenseRepository", () => ({
   OrganizationLicenseRepository: mockLicenseRepo,
+}));
+jest.mock("../repositories/UserLicenseRepository", () => ({
+  UserLicenseRepository: {},
 }));
 jest.mock("../config/utils/cache", () => ({ clearCacheByPrefix: jest.fn() }));
 jest.mock("./KodusNotificationClient", () => ({ KodusNotificationClient: {} }));
 jest.mock("./CreditService", () => ({ CreditService: {} }));
 jest.mock("./AutoTopUpService", () => ({ AutoTopUpService: {} }));
 
+import { StripeService } from "./StripeService";
 import {
-  PORTAL_CONFIG_PRICE_METADATA,
-  StripeService,
-} from "./StripeService";
+  PORTAL_CONFIG_KEY_METADATA,
+  PortalConfigurationService,
+  minimumSeatsForPrice,
+  portalConfigurationKey,
+} from "./PortalConfigurationService";
 
 const CUSTOMER = "cus_test";
-const SUBSCRIPTION = "sub_test";
-const PRODUCT = "prod_test";
+const PRODUCT = "prod_main";
 
-const price = (id: string, active = true) => ({ id, active, product: PRODUCT });
+const price = (
+  id: string,
+  {
+    product = PRODUCT,
+    interval = "month",
+    active = true,
+  }: { product?: string; interval?: string; active?: boolean } = {},
+) => ({
+  id,
+  active,
+  product,
+  recurring: { interval, interval_count: 1 },
+});
 const subscription = (
-  priceObj: ReturnType<typeof price>,
+  id: string,
+  prices: Array<ReturnType<typeof price>>,
   status = "active",
-  id = SUBSCRIPTION,
-) => ({ id, status, customer: CUSTOMER, items: { data: [{ price: priceObj }] } });
+) => ({
+  id,
+  status,
+  customer: CUSTOMER,
+  items: { data: prices.map((p) => ({ price: p })) },
+});
 
 /** A list result that is both awaitable and auto-paginated, like Stripe's. */
 const listResult = (data: unknown[]) => ({
@@ -93,18 +126,20 @@ const DEFAULT_CONFIG = {
   },
 };
 
-/** Configurations on the account: the default plus any tagged ones. */
 let configs: Array<Record<string, any>>;
 
+const setSubscriptions = (...subs: unknown[]) =>
+  mockStripe.subscriptionsList.mockResolvedValue({ data: subs });
+
 beforeEach(() => {
-  StripeService.resetPortalConfigurationCache();
+  PortalConfigurationService.resetCache();
   jest.spyOn(console, "error").mockImplementation(() => undefined);
   configs = [DEFAULT_CONFIG];
   mockLicenseRepo.findOne.mockResolvedValue({
     stripeCustomerId: CUSTOMER,
-    stripeSubscriptionId: SUBSCRIPTION,
+    stripeSubscriptionId: "sub_workspace",
   });
-  mockStripe.subscriptionsList.mockResolvedValue({ data: [] });
+  setSubscriptions();
   mockStripe.configurationsList.mockImplementation(
     (params: { is_default?: boolean }) =>
       listResult(
@@ -121,20 +156,27 @@ beforeEach(() => {
 });
 
 const openPortal = () => StripeService.createCustomerPortalSession("org", "team");
-const sessionParams = () => mockStripe.portalSessionsCreate.mock.calls[0][0];
+const sessionParams = (i = 0) => mockStripe.portalSessionsCreate.mock.calls[i][0];
+const createdProducts = (i = 0) =>
+  mockStripe.configurationsCreate.mock.calls[i][0].features.subscription_update
+    .products;
 
-describe("portal configuration per price", () => {
-  it("creates a quantity-only configuration for the subscription's price", async () => {
-    mockStripe.subscriptionsRetrieve.mockResolvedValue(
-      subscription(price("price_teams_monthly")),
-    );
+describe("plan floor", () => {
+  it("takes the minimum from the plan catalog, through the price's plan", () => {
+    expect(minimumSeatsForPrice("price_teams_monthly")).toBe(5);
+    expect(minimumSeatsForPrice("price_teams_annual")).toBe(5);
+    expect(minimumSeatsForPrice("price_managed_monthly")).toBe(1);
+    expect(minimumSeatsForPrice("price_unknown")).toBe(1);
+  });
+});
+
+describe("portal configuration from the customer's subscriptions", () => {
+  it("creates a quantity-only configuration with the plan's floor", async () => {
+    setSubscriptions(subscription("sub_workspace", [price("price_teams_monthly")]));
 
     await expect(openPortal()).resolves.toBe("https://portal");
 
     const created = mockStripe.configurationsCreate.mock.calls[0][0];
-    expect(created.metadata).toEqual({
-      [PORTAL_CONFIG_PRICE_METADATA]: "price_teams_monthly",
-    });
     expect(created.features.subscription_update).toEqual({
       enabled: true,
       default_allowed_updates: ["quantity"],
@@ -143,10 +185,11 @@ describe("portal configuration per price", () => {
         {
           product: PRODUCT,
           prices: ["price_teams_monthly"],
-          adjustable_quantity: { enabled: true, minimum: 1 },
+          adjustable_quantity: { enabled: true, minimum: 5 },
         },
       ],
     });
+    expect(created.metadata[PORTAL_CONFIG_KEY_METADATA]).toEqual(expect.any(String));
     expect(sessionParams()).toEqual({
       customer: CUSTOMER,
       return_url: expect.any(String),
@@ -154,10 +197,19 @@ describe("portal configuration per price", () => {
     });
   });
 
+  it("uses a floor of 1 for a price that is not a catalog plan's", async () => {
+    setSubscriptions(subscription("sub_workspace", [price("price_custom")]));
+
+    await openPortal();
+
+    expect(createdProducts()[0].adjustable_quantity).toEqual({
+      enabled: true,
+      minimum: 1,
+    });
+  });
+
   it("copies the other features from the default configuration", async () => {
-    mockStripe.subscriptionsRetrieve.mockResolvedValue(
-      subscription(price("price_x")),
-    );
+    setSubscriptions(subscription("sub_workspace", [price("price_x")]));
 
     await openPortal();
 
@@ -175,44 +227,125 @@ describe("portal configuration per price", () => {
     );
   });
 
-  it("gives different prices of the same product different configurations", async () => {
-    mockStripe.subscriptionsRetrieve.mockResolvedValueOnce(
-      subscription(price("price_monthly")),
+  it("puts every live subscription's price in one configuration", async () => {
+    setSubscriptions(
+      subscription("sub_workspace", [price("price_teams_monthly")]),
+      subscription("sub_connection", [price("price_teams_annual", { interval: "year" })]),
+      subscription("sub_other_product", [price("price_addon", { product: "prod_addon" })]),
+      subscription("sub_gone", [price("price_old", { product: "prod_old" })], "canceled"),
     );
-    await openPortal();
-    mockStripe.subscriptionsRetrieve.mockResolvedValueOnce(
-      subscription(price("price_annual")),
-    );
+
     await openPortal();
 
-    const [a, b] = mockStripe.portalSessionsCreate.mock.calls.map(
-      (c) => c[0].configuration,
-    );
-    expect(a).toBe("bpc_new_1");
-    expect(b).toBe("bpc_new_2");
-    expect(
-      mockStripe.configurationsCreate.mock.calls.map(
-        (c) => c[0].features.subscription_update.products[0].prices,
-      ),
-    ).toEqual([["price_monthly"], ["price_annual"]]);
+    expect(createdProducts()).toEqual([
+      {
+        product: PRODUCT,
+        prices: ["price_teams_monthly", "price_teams_annual"],
+        adjustable_quantity: { enabled: true, minimum: 5 },
+      },
+      {
+        product: "prod_addon",
+        prices: ["price_addon"],
+        adjustable_quantity: { enabled: true, minimum: 1 },
+      },
+    ]);
   });
 
-  it("reuses a configuration already tagged with the price", async () => {
-    configs.push({ id: "bpc_existing", metadata: { [PORTAL_CONFIG_PRICE_METADATA]: "price_x" } });
-    mockStripe.subscriptionsRetrieve.mockResolvedValue(
-      subscription(price("price_x")),
+  it("keeps the licence's price when two prices share a product and interval", async () => {
+    // The licence's subscription is listed last: it still wins.
+    setSubscriptions(
+      subscription("sub_connection", [price("price_managed_monthly")]),
+      subscription("sub_workspace", [price("price_teams_monthly")]),
     );
 
+    await openPortal();
+
+    expect(createdProducts()).toEqual([
+      {
+        product: PRODUCT,
+        prices: ["price_teams_monthly"],
+        adjustable_quantity: { enabled: true, minimum: 5 },
+      },
+    ]);
+  });
+
+  it("leaves out a price of the same product whose floor differs", async () => {
+    setSubscriptions(
+      subscription("sub_workspace", [price("price_managed_monthly")]),
+      subscription("sub_connection", [price("price_teams_annual", { interval: "year" })]),
+    );
+
+    await openPortal();
+
+    expect(createdProducts()).toEqual([
+      {
+        product: PRODUCT,
+        prices: ["price_managed_monthly"],
+        adjustable_quantity: { enabled: true, minimum: 1 },
+      },
+    ]);
+  });
+
+  it("caps the configuration at Stripe's 10 products", async () => {
+    setSubscriptions(
+      ...Array.from({ length: 12 }, (_, i) =>
+        subscription(`sub_${i}`, [price(`price_${i}`, { product: `prod_${i}` })]),
+      ),
+    );
+
+    await openPortal();
+
+    expect(createdProducts()).toHaveLength(10);
+  });
+
+  it("reuses a configuration with the same prices and minimums", async () => {
+    setSubscriptions(subscription("sub_workspace", [price("price_teams_monthly")]));
+    await openPortal();
+    const key =
+      mockStripe.configurationsCreate.mock.calls[0][0].metadata[PORTAL_CONFIG_KEY_METADATA];
+
+    PortalConfigurationService.resetCache();
+    mockStripe.configurationsCreate.mockClear();
     await openPortal();
 
     expect(mockStripe.configurationsCreate).not.toHaveBeenCalled();
-    expect(sessionParams().configuration).toBe("bpc_existing");
+    expect(sessionParams(1).configuration).toBe("bpc_new_1");
+    expect(configs.filter((c) => c.metadata[PORTAL_CONFIG_KEY_METADATA] === key)).toHaveLength(1);
   });
 
-  it("resolves each price once per process", async () => {
-    mockStripe.subscriptionsRetrieve.mockResolvedValue(
-      subscription(price("price_x")),
+  it("does not reuse a configuration of the same price with another minimum", async () => {
+    // Same price with a floor of 1, as built before the plan floor.
+    configs.push({
+      id: "bpc_old",
+      metadata: {
+        [PORTAL_CONFIG_KEY_METADATA]: portalConfigurationKey([
+          { id: "price_teams_monthly", product: PRODUCT, interval: "1/month", minimum: 1 },
+        ]),
+      },
+    });
+    setSubscriptions(subscription("sub_workspace", [price("price_teams_monthly")]));
+
+    await openPortal();
+
+    expect(mockStripe.configurationsCreate).toHaveBeenCalledTimes(1);
+    expect(sessionParams().configuration).toBe("bpc_new_1");
+  });
+
+  it("gives a different price set a different configuration", async () => {
+    setSubscriptions(subscription("sub_workspace", [price("price_teams_monthly")]));
+    await openPortal();
+    setSubscriptions(
+      subscription("sub_workspace", [price("price_teams_monthly")]),
+      subscription("sub_connection", [price("price_addon", { product: "prod_addon" })]),
     );
+    await openPortal();
+
+    expect(sessionParams(0).configuration).toBe("bpc_new_1");
+    expect(sessionParams(1).configuration).toBe("bpc_new_2");
+  });
+
+  it("resolves each price set once per process", async () => {
+    setSubscriptions(subscription("sub_workspace", [price("price_x")]));
 
     await Promise.all([openPortal(), openPortal()]);
     await openPortal();
@@ -226,43 +359,8 @@ describe("portal configuration per price", () => {
     }
   });
 
-  it("finds the customer's live subscription when the licence has none", async () => {
-    mockLicenseRepo.findOne.mockResolvedValue({ stripeCustomerId: CUSTOMER });
-    mockStripe.subscriptionsList.mockResolvedValue({
-      data: [
-        subscription(price("price_old"), "canceled", "sub_old"),
-        subscription(price("price_live"), "past_due", "sub_live"),
-      ],
-    });
-
-    await openPortal();
-
-    expect(mockStripe.subscriptionsRetrieve).not.toHaveBeenCalled();
-    expect(
-      mockStripe.configurationsCreate.mock.calls[0][0].metadata,
-    ).toEqual({ [PORTAL_CONFIG_PRICE_METADATA]: "price_live" });
-  });
-
-  it("falls back to the customer's other subscriptions when the licence's is canceled", async () => {
-    mockStripe.subscriptionsRetrieve.mockResolvedValue(
-      subscription(price("price_old"), "canceled"),
-    );
-    mockStripe.subscriptionsList.mockResolvedValue({
-      data: [subscription(price("price_live"), "trialing", "sub_live")],
-    });
-
-    await openPortal();
-
-    expect(sessionParams().configuration).toBe("bpc_new_1");
-    expect(
-      mockStripe.configurationsCreate.mock.calls[0][0].metadata,
-    ).toEqual({ [PORTAL_CONFIG_PRICE_METADATA]: "price_live" });
-  });
-
   it("mirrors sane defaults when the default configuration cannot be read", async () => {
-    mockStripe.subscriptionsRetrieve.mockResolvedValue(
-      subscription(price("price_x")),
-    );
+    setSubscriptions(subscription("sub_workspace", [price("price_x")]));
     mockStripe.configurationsList.mockImplementation((params) =>
       params.is_default
         ? { then: (_: unknown, reject: (e: unknown) => unknown) => reject(new Error("boom")) }
@@ -271,48 +369,32 @@ describe("portal configuration per price", () => {
 
     await openPortal();
 
-    const created = mockStripe.configurationsCreate.mock.calls[0][0];
-    expect(created.features.subscription_cancel).toEqual({
-      enabled: true,
-      mode: "at_period_end",
-      proration_behavior: "none",
-    });
+    expect(
+      mockStripe.configurationsCreate.mock.calls[0][0].features.subscription_cancel,
+    ).toEqual({ enabled: true, mode: "at_period_end", proration_behavior: "none" });
     expect(sessionParams().configuration).toBe("bpc_new_1");
   });
 });
 
 describe("portal falls back to the default configuration", () => {
-  const expectDefaultSession = () => {
-    expect(sessionParams()).toEqual({
+  const expectDefaultSession = (i = 0) => {
+    expect(sessionParams(i)).toEqual({
       customer: CUSTOMER,
       return_url: expect.any(String),
     });
   };
 
   it("when the customer has no live subscription", async () => {
-    mockLicenseRepo.findOne.mockResolvedValue({ stripeCustomerId: CUSTOMER });
-    mockStripe.subscriptionsList.mockResolvedValue({
-      data: [subscription(price("price_x"), "canceled")],
-    });
+    setSubscriptions(subscription("sub_workspace", [price("price_x")], "canceled"));
 
     await expect(openPortal()).resolves.toBe("https://portal");
     expectDefaultSession();
     expect(mockStripe.configurationsCreate).not.toHaveBeenCalled();
   });
 
-  it("when the licence's subscription belongs to another customer", async () => {
-    mockStripe.subscriptionsRetrieve.mockResolvedValue({
-      ...subscription(price("price_x")),
-      customer: "cus_other",
-    });
-
-    await openPortal();
-    expectDefaultSession();
-  });
-
-  it("when the price is inactive (archived or inline)", async () => {
-    mockStripe.subscriptionsRetrieve.mockResolvedValue(
-      subscription(price("price_x", false)),
+  it("when every price is inactive (archived or inline)", async () => {
+    setSubscriptions(
+      subscription("sub_workspace", [price("price_x", { active: false })]),
     );
 
     await openPortal();
@@ -320,17 +402,15 @@ describe("portal falls back to the default configuration", () => {
     expect(mockStripe.configurationsCreate).not.toHaveBeenCalled();
   });
 
-  it("when reading the subscription fails", async () => {
-    mockStripe.subscriptionsRetrieve.mockRejectedValue(new Error("boom"));
+  it("when listing subscriptions fails", async () => {
+    mockStripe.subscriptionsList.mockRejectedValue(new Error("boom"));
 
     await openPortal();
     expectDefaultSession();
   });
 
   it("when listing configurations fails", async () => {
-    mockStripe.subscriptionsRetrieve.mockResolvedValue(
-      subscription(price("price_x")),
-    );
+    setSubscriptions(subscription("sub_workspace", [price("price_x")]));
     mockStripe.configurationsList.mockImplementation(() => ({
       async *[Symbol.asyncIterator]() {
         throw new Error("boom");
@@ -342,9 +422,7 @@ describe("portal falls back to the default configuration", () => {
   });
 
   it("when Stripe rejects the new configuration, and retries next time", async () => {
-    mockStripe.subscriptionsRetrieve.mockResolvedValue(
-      subscription(price("price_x")),
-    );
+    setSubscriptions(subscription("sub_workspace", [price("price_x")]));
     mockStripe.configurationsCreate.mockRejectedValueOnce(
       new Error("price not allowed"),
     );
@@ -353,8 +431,26 @@ describe("portal falls back to the default configuration", () => {
     expectDefaultSession();
 
     await openPortal();
-    expect(mockStripe.portalSessionsCreate.mock.calls[1][0].configuration).toBe(
-      "bpc_new_1",
-    );
+    expect(sessionParams(1).configuration).toBe("bpc_new_1");
+  });
+
+  it("when Stripe rejects a cached configuration, and forgets it", async () => {
+    setSubscriptions(subscription("sub_workspace", [price("price_x")]));
+    await openPortal();
+    expect(sessionParams(0).configuration).toBe("bpc_new_1");
+
+    // Deactivated in Stripe since: no longer listed, sessions refuse it.
+    configs = configs.filter((c) => c.id !== "bpc_new_1");
+    mockStripe.portalSessionsCreate.mockImplementation(async (params) => {
+      if (params.configuration === "bpc_new_1") throw new Error("inactive");
+      return { url: "https://portal" };
+    });
+
+    await expect(openPortal()).resolves.toBe("https://portal");
+    expect(sessionParams(1).configuration).toBe("bpc_new_1");
+    expectDefaultSession(2);
+
+    await openPortal();
+    expect(sessionParams(3).configuration).toBe("bpc_new_2");
   });
 });
