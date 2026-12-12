@@ -13,15 +13,6 @@ import { Between, In, IsNull, LessThan } from "typeorm";
 import { ConnectionLicenseRepository } from "../repositories/ConnectionLicenseRepository";
 import { ConnectionLicenseService, SeatPool } from "./ConnectionLicenseService";
 import { clearCacheByPrefix } from "../config/utils/cache";
-import { buildLogApiUrl } from "../config/utils/urlBuilder";
-import {
-    SIGNATURE_HEADER,
-    TIMESTAMP_HEADER,
-    WEBHOOK_SECRET_ENV,
-    sign,
-    signaturePayload,
-} from "../config/utils/serviceToken";
-import axios from "axios";
 import { AppDataSource } from "../config/database";
 import { KodusNotificationClient } from "./KodusNotificationClient";
 
@@ -560,7 +551,9 @@ export class OrganizationLicenseService {
     }
 
     /**
-     * Notifica a API de logs sobre mudanças de status dos usuários
+     * Sends each seat change to kodus-ai's activity log through the same
+     * client as the other billing callbacks. Never throws; every failure is
+     * logged by the client with its reason.
      */
     static async notifyUserStatusChanges(
         userLicenses: UserLicense[],
@@ -572,52 +565,16 @@ export class OrganizationLicenseService {
         },
         userName: string,
     ): Promise<void> {
-        // kodus-ai accepts this callback only when signed with the shared
-        // webhook secret, like the /billing/events notifications.
-        const secret = (process.env[WEBHOOK_SECRET_ENV] ?? "").trim();
-        if (!secret) {
-            throw new Error(
-                `${WEBHOOK_SECRET_ENV} is not configured — cannot sign the user status log`,
-            );
-        }
-
-        try {
-            // Processa cada licença individualmente
-            for (const license of userLicenses) {
-                const userStatusChange = {
-                    gitId: license.git_id,
-                    gitTool: license.git_tool,
-                    licenseStatus: license.licenseStatus,
-                    organizationId,
-                    teamId,
-                    editedBy,
-                    userName,
-                };
-
-                const path = "/user-log/status-change";
-                const apiUrl = buildLogApiUrl(path);
-                const rawBody = JSON.stringify(userStatusChange);
-                const timestamp = String(Date.now());
-
-                await axios.post(apiUrl, rawBody, {
-                    headers: {
-                        "Content-Type": "application/json",
-                        [SIGNATURE_HEADER]: sign(
-                            secret,
-                            signaturePayload("POST", path, "", timestamp, rawBody),
-                        ),
-                        [TIMESTAMP_HEADER]: timestamp,
-                    },
-                    timeout: 3000,
-                    // The signature covers exactly this string.
-                    transformRequest: [(data) => data],
-                });
-            }
-        } catch (error) {
-            throw new Error(
-                "Erro ao registrar log de mudanças de status:",
-                error,
-            );
+        for (const license of userLicenses) {
+            await KodusNotificationClient.notifyUserStatusChanged({
+                gitId: license.git_id,
+                gitTool: license.git_tool,
+                licenseStatus: license.licenseStatus,
+                organizationId,
+                teamId,
+                editedBy,
+                userName,
+            });
         }
     }
 
