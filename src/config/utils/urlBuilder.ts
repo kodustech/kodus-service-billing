@@ -52,18 +52,34 @@ export function createApiUrl(options: UrlBuilderOptions): string {
   return `${protocol}://${hostname}${portPart}${pathPart}`;
 }
 
+/** Base URL of the kodus-ai API, e.g. `https://api.kodus.io`. */
+export const KODUS_API_URL_ENV = "KODUS_API_URL";
+
 /**
- * Constrói URL para chamadas à API kodus-ai (callbacks de notificação e o
- * log de status de usuários, todos via KodusNotificationClient).
+ * URL of a kodus-ai API route, for every billing -> kodus-ai callback
+ * (KodusNotificationClient).
  *
- * Retorna `null` quando as variáveis de ambiente não estão configuradas;
- * o client registra o motivo e não envia.
+ * `KODUS_API_URL` (a full base URL) wins. Without it, the older
+ * `API_BILLING_HOSTNAME_API_ORCHESTRATOR` (+ optional
+ * `API_BILLING_PORT_API_ORCHESTRATOR`) still works: a hostname that already
+ * carries its scheme is used as the base URL, and a missing port means the
+ * scheme's default one.
+ *
+ * Returns `null` when neither is configured; the client logs that and sends
+ * nothing.
  */
 export function buildKodusApiUrl(path: string = ''): string | null {
-  const hostname = process.env.API_BILLING_HOSTNAME_API_ORCHESTRATOR;
-  const port = process.env.API_BILLING_PORT_API_ORCHESTRATOR;
-  if (!hostname || !port) return null;
-  return createApiUrl({ hostname, port, path });
+  const pathPart = path.startsWith('/') ? path : `/${path}`;
+  const base = (process.env[KODUS_API_URL_ENV] ?? '').trim();
+  if (base) return `${base.replace(/\/+$/, '')}${pathPart}`;
+
+  const hostname = (process.env.API_BILLING_HOSTNAME_API_ORCHESTRATOR ?? '').trim();
+  if (!hostname) return null;
+  if (/^https?:\/\//i.test(hostname)) {
+    return `${hostname.replace(/\/+$/, '')}${pathPart}`;
+  }
+  const port = (process.env.API_BILLING_PORT_API_ORCHESTRATOR ?? '').trim();
+  return createApiUrl({ hostname, port, path: pathPart });
 }
 
 /**

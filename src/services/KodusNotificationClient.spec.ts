@@ -289,7 +289,7 @@ describe("KodusNotificationClient", () => {
 
       expect(post).not.toHaveBeenCalled();
       expect(log.mock.calls[0][0]).toBe(
-        "KodusNotificationClient: user-status-changed not sent to /billing/events/user-status-changed: API_BILLING_HOSTNAME_API_ORCHESTRATOR / API_BILLING_PORT_API_ORCHESTRATOR not configured",
+        "KodusNotificationClient: user-status-changed not sent to /billing/events/user-status-changed: KODUS_API_URL (or API_BILLING_HOSTNAME_API_ORCHESTRATOR) not configured",
       );
     });
 

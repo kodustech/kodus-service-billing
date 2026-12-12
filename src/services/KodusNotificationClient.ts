@@ -147,7 +147,7 @@ export class KodusNotificationClient {
       const url = buildKodusApiUrl(path);
       if (!url) {
         console.error(
-          `KodusNotificationClient: ${event} not sent to ${path}: API_BILLING_HOSTNAME_API_ORCHESTRATOR / API_BILLING_PORT_API_ORCHESTRATOR not configured`
+          `KodusNotificationClient: ${event} not sent to ${path}: KODUS_API_URL (or API_BILLING_HOSTNAME_API_ORCHESTRATOR) not configured`
         );
         return;
       }
