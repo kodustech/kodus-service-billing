@@ -560,7 +560,10 @@ export class OrganizationLicenseService {
     }
 
     /**
-     * Notifica a API de logs sobre mudanças de status dos usuários
+     * Sends each seat change to kodus-ai's activity log
+     * (`POST /user-log/status-change`). Never throws: a failure is logged as
+     * `user_status_log_failed` with its reason (missing config, HTTP status or
+     * network code), and one failed seat does not stop the others.
      */
     static async notifyUserStatusChanges(
         userLicenses: UserLicense[],
@@ -572,33 +575,53 @@ export class OrganizationLicenseService {
         },
         userName: string,
     ): Promise<void> {
+        const path = "/user-log/status-change";
+        const logFailure = (details: Record<string, unknown>) =>
+            console.error(
+                JSON.stringify({
+                    message: "user_status_log_failed",
+                    organizationId,
+                    teamId,
+                    path,
+                    ...details,
+                }),
+            );
+
         // kodus-ai accepts this callback only when signed with the shared
         // webhook secret, like the /billing/events notifications.
         const secret = (process.env[WEBHOOK_SECRET_ENV] ?? "").trim();
         if (!secret) {
-            throw new Error(
-                `${WEBHOOK_SECRET_ENV} is not configured — cannot sign the user status log`,
-            );
+            logFailure({
+                reason: `${WEBHOOK_SECRET_ENV} is not configured`,
+                seats: userLicenses.length,
+            });
+            return;
         }
 
+        let apiUrl: string;
         try {
-            // Processa cada licença individualmente
-            for (const license of userLicenses) {
-                const userStatusChange = {
-                    gitId: license.git_id,
-                    gitTool: license.git_tool,
-                    licenseStatus: license.licenseStatus,
-                    organizationId,
-                    teamId,
-                    editedBy,
-                    userName,
-                };
+            apiUrl = buildLogApiUrl(path);
+        } catch (error) {
+            logFailure({
+                reason: error instanceof Error ? error.message : String(error),
+                seats: userLicenses.length,
+            });
+            return;
+        }
 
-                const path = "/user-log/status-change";
-                const apiUrl = buildLogApiUrl(path);
-                const rawBody = JSON.stringify(userStatusChange);
-                const timestamp = String(Date.now());
+        for (const license of userLicenses) {
+            const rawBody = JSON.stringify({
+                gitId: license.git_id,
+                gitTool: license.git_tool,
+                licenseStatus: license.licenseStatus,
+                organizationId,
+                teamId,
+                editedBy,
+                userName,
+            });
+            const timestamp = String(Date.now());
 
+            try {
                 await axios.post(apiUrl, rawBody, {
                     headers: {
                         "Content-Type": "application/json",
@@ -612,12 +635,19 @@ export class OrganizationLicenseService {
                     // The signature covers exactly this string.
                     transformRequest: [(data) => data],
                 });
+            } catch (error) {
+                logFailure({
+                    gitId: license.git_id,
+                    status: axios.isAxiosError(error)
+                        ? (error.response?.status ?? null)
+                        : null,
+                    code: axios.isAxiosError(error)
+                        ? (error.code ?? null)
+                        : null,
+                    reason:
+                        error instanceof Error ? error.message : String(error),
+                });
             }
-        } catch (error) {
-            throw new Error(
-                "Erro ao registrar log de mudanças de status:",
-                error,
-            );
         }
     }
 
