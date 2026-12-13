@@ -3,6 +3,7 @@ import "dotenv/config";
 import { OrganizationLicenseRepository } from "../repositories/OrganizationLicenseRepository";
 import { SubscriptionStatus, PlanType } from "../entities/OrganizationLicense";
 import { clearCacheByPrefix } from "../config/utils/cache";
+import { frontendUrl } from "../config/utils/frontendUrl";
 import { getPlanTypeByPriceId, getPriceIdForPlan } from "../config/planPricing";
 import { KodusNotificationClient } from "./KodusNotificationClient";
 import { CreditService } from "./CreditService";
@@ -161,8 +162,8 @@ export class StripeService {
       // One customer per workspace: the wallet's card and every connection's
       // subscription land on the same invoices and portal.
       ...(license.stripeCustomerId ? { customer: license.stripeCustomerId } : {}),
-      success_url: `${process.env.FRONTEND_URL}/subscription/success?session_id={CHECKOUT_SESSION_ID}`,
-      cancel_url: `${process.env.FRONTEND_URL}/subscription/cancel`,
+      success_url: frontendUrl("/setup/subscription/success?session_id={CHECKOUT_SESSION_ID}"),
+      cancel_url: frontendUrl("/setup/subscription/cancel"),
       client_reference_id: organizationId,
       metadata: {
         organizationId: organizationId,
@@ -336,8 +337,8 @@ export class StripeService {
       ...(license.stripeCustomerId
         ? { customer: license.stripeCustomerId }
         : { customer_creation: "always" as const }),
-      success_url: `${process.env.FRONTEND_URL}/byok?credits=success&session_id={CHECKOUT_SESSION_ID}#kodus`,
-      cancel_url: `${process.env.FRONTEND_URL}/byok?credits=cancel#kodus`,
+      success_url: frontendUrl("/byok?credits=success&session_id={CHECKOUT_SESSION_ID}#kodus"),
+      cancel_url: frontendUrl("/byok?credits=cancel#kodus"),
       client_reference_id: organizationId,
       metadata: {
         kind: "credit_pack",
@@ -390,8 +391,8 @@ export class StripeService {
       mode: "setup",
       payment_method_types: ["card"],
       customer,
-      success_url: `${process.env.FRONTEND_URL}/byok?credits=card_saved#kodus`,
-      cancel_url: `${process.env.FRONTEND_URL}/byok?credits=cancel#kodus`,
+      success_url: frontendUrl("/byok?credits=card_saved#kodus"),
+      cancel_url: frontendUrl("/byok?credits=cancel#kodus"),
       client_reference_id: organizationId,
       metadata: {
         kind: "credit_payment_method",
@@ -805,7 +806,7 @@ export class StripeService {
         ? new Date(invoice.next_payment_attempt * 1000).toISOString()
         : undefined,
       updatePaymentUrl: process.env.FRONTEND_URL
-        ? `${process.env.FRONTEND_URL}/settings/subscription`
+        ? frontendUrl("/settings/subscription")
         : undefined,
     }).catch(() => {
       /* unreachable — client swallows internally; defense-in-depth only */
@@ -939,7 +940,7 @@ export class StripeService {
     }
 
     const customer = license.stripeCustomerId;
-    const return_url = `${process.env.FRONTEND_URL}/subscription`;
+    const return_url = frontendUrl("/setup/subscription");
 
     const configuration = await PortalConfigurationService.resolve(
       customer,
