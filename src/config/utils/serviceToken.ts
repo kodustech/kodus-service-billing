@@ -2,7 +2,9 @@ import * as crypto from "crypto";
 import { NextFunction, Request, Response } from "express";
 
 /**
- * Service-to-service auth for the prepaid-credit routes.
+ * Service-to-service auth for the prepaid-credit routes and the Git
+ * connection routes (`/connections*`, which decide which connection a
+ * subscription applies to).
  *
  * WHY only these routes: this service has never authenticated its callers —
  * every route takes the organizationId from the request and trusts it. The
@@ -44,8 +46,9 @@ import { NextFunction, Request, Response } from "express";
  * (`x-kodus-signature`, HMAC-SHA256).
  *
  * Callers that must sign: the API's metering sweep (`/credits/debit` via
- * AxiosLicenseService) and the web's SERVER-side billing fetches. No browser
- * ever needs this — the web proxy denies `/credits/*` outright.
+ * AxiosLicenseService), its connection calls (same client), and the web's
+ * SERVER-side billing fetches. No browser ever needs this — the web proxy
+ * denies `/credits/*` and `/connections*` outright.
  */
 export const SIGNATURE_HEADER = "x-kodus-signature";
 export const TIMESTAMP_HEADER = "x-kodus-timestamp";
@@ -88,7 +91,7 @@ export function serviceSecret(): string {
 
 let secretSourceLogged = false;
 
-/** Say once, at the first credit request, which secrets are in play. */
+/** Say once, at the first signed request, which secrets are in play. */
 function logSecretSource(): void {
   if (secretSourceLogged) return;
   secretSourceLogged = true;
@@ -96,13 +99,13 @@ function logSecretSource(): void {
   const webhook = (process.env[WEBHOOK_SECRET_ENV] ?? "").trim();
   if (dedicated && webhook) {
     console.warn(
-      `Credit routes accept BOTH ${SERVICE_TOKEN_ENV} and ${WEBHOOK_SECRET_ENV}. ` +
+      `Signed routes accept BOTH ${SERVICE_TOKEN_ENV} and ${WEBHOOK_SECRET_ENV}. ` +
         `The shared webhook secret is the contract; unset ${SERVICE_TOKEN_ENV} ` +
         `once no caller signs with it.`,
     );
   } else {
     console.log(
-      `Credit routes authenticated with ${
+      `Signed routes authenticated with ${
         dedicated ? SERVICE_TOKEN_ENV : WEBHOOK_SECRET_ENV
       }.`,
     );
@@ -208,7 +211,7 @@ export function verifyServiceSignature(req: Request): SignatureVerdict {
 }
 
 /**
- * Express middleware: require a valid signature on the credit routes. Fails
+ * Express middleware: require a valid signature on the credit and connection routes. Fails
  * CLOSED — no secret configured answers 500, never "open for everyone".
  */
 export function requireServiceToken(
@@ -220,7 +223,7 @@ export function requireServiceToken(
   if (verdict === "no-secret") {
     console.error(
       `Neither ${SERVICE_TOKEN_ENV} nor ${WEBHOOK_SECRET_ENV} is configured — ` +
-        `refusing credit routes. Set the webhook secret (already required for ` +
+        `refusing signed routes. Set the webhook secret (already required for ` +
         `outbound notifications) to enable prepaid credits.`,
     );
     res.status(500).json({ error: "Service secret not configured" });
@@ -229,7 +232,7 @@ export function requireServiceToken(
   logSecretSource();
   if (verdict !== "ok") {
     console.warn(
-      `Rejected a credit request (${verdict} ${SIGNATURE_HEADER}): ${req.method} ${req.path}`,
+      `Rejected a signed-route request (${verdict} ${SIGNATURE_HEADER}): ${req.method} ${req.path}`,
     );
     res.status(401).json({ error: "Unauthorized" });
     return;
