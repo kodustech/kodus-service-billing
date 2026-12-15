@@ -68,6 +68,13 @@ jest.mock("../repositories/UserLicenseRepository", () => ({
   },
 }));
 jest.mock("../config/utils/cache", () => ({ clearCacheByPrefix: jest.fn() }));
+// No organization in these tests is being deleted.
+jest.mock("./organizationDeletion", () => ({
+  organizationDeletion: {
+    assertNotFrozen: jest.fn(async () => undefined),
+    interceptWebhook: jest.fn(async () => false),
+  },
+}));
 jest.mock("./KodusNotificationClient", () => ({
   KodusNotificationClient: { notifyPlanChanged: jest.fn(async () => undefined) },
 }));
