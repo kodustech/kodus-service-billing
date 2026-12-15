@@ -396,7 +396,8 @@ export class ConnectionLicenseService {
         if (reactivate.length) {
           await seats.update(
             { id: In(reactivate) },
-            { licenseStatus: LicenseStatus.ACTIVE },
+            // Reactivated now: a later seat release orders by assignedAt.
+            { licenseStatus: LicenseStatus.ACTIVE, assignedAt: new Date() },
           );
         }
         if (moveActive.length) {

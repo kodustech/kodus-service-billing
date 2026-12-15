@@ -75,6 +75,12 @@ jest.mock("./ConnectionLicenseService", () => ({
     }),
   },
 }));
+jest.mock("../repositories/UserLicenseRepository", () => ({
+  UserLicenseRepository: {
+    find: jest.fn(async () => []),
+    update: jest.fn(async () => ({ affected: 0 })),
+  },
+}));
 jest.mock("../config/utils/cache", () => ({ clearCacheByPrefix: jest.fn() }));
 jest.mock("./KodusNotificationClient", () => ({
   KodusNotificationClient: {

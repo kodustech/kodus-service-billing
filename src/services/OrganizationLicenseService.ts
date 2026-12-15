@@ -443,6 +443,14 @@ export class OrganizationLicenseService {
 
                     // Atualizar a licença existente com os novos dados
                     existingLicense.git_tool = user.gitTool;
+                    // A reactivated seat counts as assigned now, so a later
+                    // seat release (most recently assigned first) sees it so.
+                    if (
+                        existingLicense.licenseStatus === LicenseStatus.INACTIVE &&
+                        user.licenseStatus === LicenseStatus.ACTIVE
+                    ) {
+                        existingLicense.assignedAt = new Date();
+                    }
                     existingLicense.licenseStatus = user.licenseStatus;
                     if (user.gitHost) existingLicense.git_host = user.gitHost;
 
