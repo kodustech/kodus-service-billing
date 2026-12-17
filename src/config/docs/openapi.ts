@@ -88,7 +88,7 @@ export function buildOpenApiSpec() {
         },
         GitTool: {
           type: "string",
-          enum: ["github", "gitlab", "bitbucket", "azure_repos"],
+          enum: ["github", "gitlab", "bitbucket", "azure_repos", "forgejo"],
         },
         OrganizationLicenseDto: {
           type: "object",
