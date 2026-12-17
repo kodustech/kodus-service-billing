@@ -87,6 +87,23 @@ export class KodusNotificationClient {
     await this.post("credits-low", input);
   }
 
+  /** A seat's license was assigned or released. kodus-ai writes it to the
+   *  org's activity log as "User Enabled" / "User Disabled". */
+  static async notifyUserStatusChanged(input: {
+    organizationId: string;
+    teamId: string;
+    gitId: string;
+    gitTool: string;
+    licenseStatus: "active" | "inactive";
+    editedBy: { email: string; userId: string };
+    userName?: string;
+  }): Promise<void> {
+    await this.post("user-status-changed", input, {
+      path: this.USER_STATUS_FALLBACK_PATH,
+      signing: "request",
+    });
+  }
+
   /** Served by the kodus-ai API. Never put "webhook" in it: the kodus-ai ALB
    *  routes every `*\/webhook*` path to its webhooks ingestion service. */
   private static readonly PATH_PREFIX = "/billing/events";
@@ -96,6 +113,11 @@ export class KodusNotificationClient {
    *  can land in any order or be rolled back independently. Drop it (and
    *  FALLBACK_STATUSES) once kodus-ai removes the legacy controller. */
   private static readonly LEGACY_PATH_PREFIX = "/billing/webhook";
+
+  /** The route seat changes used before /billing/events/user-status-changed
+   *  (kodus-ai#3021), signed with the same scheme. Same fallback rule as the
+   *  legacy receiver; drop it once that route is deployed everywhere. */
+  private static readonly USER_STATUS_FALLBACK_PATH = "/user-log/status-change";
 
   /** Answers that mean the API handler never ran, so nothing was emitted
    *  and the legacy receiver can take the same bytes: 404 (route not
@@ -111,22 +133,34 @@ export class KodusNotificationClient {
 
   private static async post(
     event: string,
-    body: Record<string, unknown>
+    body: Record<string, unknown>,
+    fallback: { path: string; signing: "body" | "request" } = {
+      path: `${this.LEGACY_PATH_PREFIX}/${event}`,
+      signing: "body",
+    }
   ): Promise<void> {
     let attemptedPath: string | undefined;
     try {
       const path = `${this.PATH_PREFIX}/${event}`;
-      const legacyPath = `${this.LEGACY_PATH_PREFIX}/${event}`;
       // Logged instead of the URL: host and port come from the environment.
       attemptedPath = path;
       const url = buildKodusApiUrl(path);
-      if (!url) return; // Integration not configured for this env.
+      if (!url) {
+        console.error(
+          `KodusNotificationClient: ${event} not sent to ${path}: KODUS_API_URL (or API_BILLING_HOSTNAME_API_ORCHESTRATOR) not configured`
+        );
+        return;
+      }
 
       const secret = process.env.KODUS_NOTIFICATION_WEBHOOK_SECRET;
-      if (!secret) return; // No secret — silently skip rather than 401.
+      if (!secret) {
+        console.error(
+          `KodusNotificationClient: ${event} not sent to ${path}: KODUS_NOTIFICATION_WEBHOOK_SECRET not configured`
+        );
+        return;
+      }
 
       const rawBody = JSON.stringify(body);
-      const timestamp = String(Date.now());
 
       const send = (target: string, headers: Record<string, string>) =>
         axios.post(target, rawBody, {
@@ -136,22 +170,26 @@ export class KodusNotificationClient {
           // computed over exactly that string.
           transformRequest: [(data) => data],
         });
-
-      try {
-        await send(url, {
+      const signed = (target: string) => {
+        const timestamp = String(Date.now());
+        return {
           [SIGNATURE_HEADER]: sign(
             secret,
-            signaturePayload("POST", path, "", timestamp, rawBody)
+            signaturePayload("POST", target, "", timestamp, rawBody)
           ),
           [TIMESTAMP_HEADER]: timestamp,
-        });
+        };
+      };
+
+      try {
+        await send(url, signed(path));
       } catch (error) {
-        const legacyUrl = buildKodusApiUrl(legacyPath);
+        const fallbackUrl = buildKodusApiUrl(fallback.path);
         const status = axios.isAxiosError(error)
           ? error.response?.status
           : undefined;
         if (
-          !legacyUrl ||
+          !fallbackUrl ||
           status === undefined ||
           !this.FALLBACK_STATUSES.has(status)
         ) {
@@ -159,15 +197,20 @@ export class KodusNotificationClient {
         }
         // Keep the primary rejection visible even when the fallback lands.
         console.warn(
-          `KodusNotificationClient: ${event} rejected by ${path} (${status}), retrying ${legacyPath}`
+          `KodusNotificationClient: ${event} rejected by ${path} (${status}), retrying ${fallback.path}`
         );
-        attemptedPath = legacyPath;
-        // The legacy receiver verifies an HMAC over the body alone.
-        await send(legacyUrl, {
-          [SIGNATURE_HEADER]: createHmac("sha256", secret)
-            .update(rawBody)
-            .digest("hex"),
-        });
+        attemptedPath = fallback.path;
+        await send(
+          fallbackUrl,
+          fallback.signing === "request"
+            ? signed(fallback.path)
+            : {
+                // The legacy receiver verifies an HMAC over the body alone.
+                [SIGNATURE_HEADER]: createHmac("sha256", secret)
+                  .update(rawBody)
+                  .digest("hex"),
+              }
+        );
       }
     } catch (error) {
       // Hard rule: never let an outbound notification failure bubble

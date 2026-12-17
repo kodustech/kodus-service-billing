@@ -1,6 +1,9 @@
 import axios from "axios";
 
+import { createHmac } from "crypto";
+
 import { KodusNotificationClient } from "./KodusNotificationClient";
+import { buildKodusApiUrl } from "../config/utils/urlBuilder";
 
 jest.mock("axios", () => {
   const mock = {
@@ -10,10 +13,11 @@ jest.mock("axios", () => {
   return { __esModule: true, default: mock, ...mock };
 });
 jest.mock("../config/utils/urlBuilder", () => ({
-  buildKodusApiUrl: (path: string) => `https://api.kodus.io${path}`,
+  buildKodusApiUrl: jest.fn((path: string) => `https://api.kodus.io${path}`),
 }));
 
 const post = axios.post as jest.Mock;
+const buildUrl = buildKodusApiUrl as jest.Mock;
 const SECRET = "test-secret";
 
 const sent = (n = 0) => {
@@ -26,6 +30,16 @@ const httpError = (status?: number) =>
     isAxiosError: true,
     response: status ? { status } : undefined,
   });
+
+const seat = {
+  organizationId: "org-1",
+  teamId: "team-1",
+  gitId: "42",
+  gitTool: "github",
+  licenseStatus: "inactive" as const,
+  editedBy: { email: "system@kodus.ai", userId: "" },
+  userName: "Stripe seat change",
+};
 
 describe("KodusNotificationClient", () => {
   beforeEach(() => {
@@ -88,6 +102,7 @@ describe("KodusNotificationClient", () => {
           exhausted: false,
         }),
     ],
+    ["user-status-changed", () => KodusNotificationClient.notifyUserStatusChanged(seat)],
   ];
 
   // The kodus-ai ALB sends every `*/webhook*` path to its webhooks
@@ -226,6 +241,68 @@ describe("KodusNotificationClient", () => {
       });
 
       expect(post).toHaveBeenCalledTimes(1);
+    });
+  });
+
+  describe("user-status-changed", () => {
+    it("falls back to /user-log/status-change, signed for that route, when the API has no /billing/events route yet", async () => {
+      post.mockRejectedValueOnce(httpError(404));
+      jest.spyOn(console, "warn").mockImplementation(() => undefined);
+
+      await KodusNotificationClient.notifyUserStatusChanged(seat);
+
+      expect(post).toHaveBeenCalledTimes(2);
+      const { url, rawBody, config } = sent(1);
+      expect(url).toBe("https://api.kodus.io/user-log/status-change");
+      expect(rawBody).toBe(sent(0).rawBody);
+      const timestamp = config.headers["x-kodus-timestamp"];
+      expect(config.headers["x-kodus-signature"]).toBe(
+        createHmac("sha256", SECRET)
+          .update(
+            ["POST", "/user-log/status-change", "", timestamp, rawBody].join(
+              "\n",
+            ),
+          )
+          .digest("hex"),
+      );
+    });
+
+    it("does not fall back when the API answered 400 (the handler ran)", async () => {
+      post.mockRejectedValueOnce(httpError(400));
+      const log = jest.spyOn(console, "error").mockImplementation(() => undefined);
+
+      await KodusNotificationClient.notifyUserStatusChanged(seat);
+
+      expect(post).toHaveBeenCalledTimes(1);
+      expect(log.mock.calls[0][0]).toBe(
+        "KodusNotificationClient: failed to deliver user-status-changed to /billing/events/user-status-changed (400)",
+      );
+    });
+  });
+
+  describe("missing configuration is logged, never silent", () => {
+    it("logs a missing kodus-ai host and sends nothing", async () => {
+      buildUrl.mockReturnValueOnce(null);
+      const log = jest.spyOn(console, "error").mockImplementation(() => undefined);
+
+      await KodusNotificationClient.notifyUserStatusChanged(seat);
+
+      expect(post).not.toHaveBeenCalled();
+      expect(log.mock.calls[0][0]).toBe(
+        "KodusNotificationClient: user-status-changed not sent to /billing/events/user-status-changed: KODUS_API_URL (or API_BILLING_HOSTNAME_API_ORCHESTRATOR) not configured",
+      );
+    });
+
+    it("logs a missing secret and sends nothing unsigned", async () => {
+      delete process.env.KODUS_NOTIFICATION_WEBHOOK_SECRET;
+      const log = jest.spyOn(console, "error").mockImplementation(() => undefined);
+
+      await KodusNotificationClient.notifyPlanChanged({ organizationId: "org-1" });
+
+      expect(post).not.toHaveBeenCalled();
+      expect(log.mock.calls[0][0]).toBe(
+        "KodusNotificationClient: plan-changed not sent to /billing/events/plan-changed: KODUS_NOTIFICATION_WEBHOOK_SECRET not configured",
+      );
     });
   });
 
