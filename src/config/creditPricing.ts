@@ -1,4 +1,6 @@
-import { SubscriptionStatus } from "../entities/OrganizationLicense";
+import type Stripe from "stripe";
+
+import { PlanType, SubscriptionStatus } from "../entities/OrganizationLicense";
 
 /**
  * Prepaid-credit commercial parameters ("Kodus as the provider").
@@ -9,19 +11,17 @@ import { SubscriptionStatus } from "../entities/OrganizationLicense";
  * the tokens used, no markup — so what the customer sees on the ledger is
  * exactly what the model cost.
  *
- * What the customer PAYS comes from one multi-currency Stripe Price
- * (`STRIPE_CREDITS_PRICE_ID`): one unit = US$1 of credit, priced in USD with
- * the markup already embedded, plus a BRL currency option. The account is
- * Brazilian, so USD is not a settlement currency and Adaptive Pricing does
- * not apply; a BRL customer pays the BRL option instead. `CREDITS_MARKUP_PCT`
- * must match the markup the Price embeds: it only feeds the quote shown to
- * the UI and the purchase metadata, never the amount charged.
+ * What the customer PAYS comes from a multi-currency Stripe Price: one unit =
+ * US$1 of credit, priced in USD with the fee already embedded (US$1.10 at
+ * 10%), plus a BRL currency option. The account is Brazilian, so USD is not
+ * a settlement currency and Adaptive Pricing does not apply; a BRL customer
+ * pays the BRL option instead.
  *
- * Two fees: subscribers (an ACTIVE paid plan) pay `CREDITS_SUBSCRIBER_MARKUP_PCT`
- * through `STRIPE_CREDITS_SUBSCRIBER_PRICE_ID`; everyone else (trial, free,
- * lapsed) pays `CREDITS_MARKUP_PCT` through `STRIPE_CREDITS_PRICE_ID`. Each
- * pct must match the markup its Price embeds. `creditPricingFor` is the one
- * place that picks; every quote and every charge goes through it.
+ * Two Prices: subscribers (ACTIVE paid plan, not free) buy through
+ * `STRIPE_CREDITS_SUBSCRIBER_PRICE_ID`; everyone else (trial, free, lapsed)
+ * through `STRIPE_CREDITS_PRICE_ID`. The fee QUOTED is read from the Price
+ * the org will be charged (`markupPctOfPrice`), never configured beside it,
+ * so the quote cannot disagree with the charge.
  *
  * Everything here is env-driven so pricing changes are a config change, not
  * a deploy. Parsed once at module load; invalid values fall back to defaults.
@@ -32,22 +32,10 @@ const num = (raw: string | undefined, fallback: number): number => {
   return Number.isFinite(n) ? n : fallback;
 };
 
-/** Fee added on top of the credit amount at checkout, for non-subscribers. */
-export const CREDITS_MARKUP_PCT = Math.max(
-  0,
-  num(process.env.CREDITS_MARKUP_PCT, 10),
-);
-
 /** The fee every auto top-up claimed before requests were stored was sent
- *  at. Their replay must rebuild that request byte for byte, whatever the
- *  fees are now. */
+ *  at (the only fee there was then). Their replay must rebuild that request
+ *  byte for byte, whatever the Prices are now. */
 export const LEGACY_AUTO_TOPUP_MARKUP_PCT = 7;
-
-/** Fee for subscribers (ACTIVE paid plan). */
-export const CREDITS_SUBSCRIBER_MARKUP_PCT = Math.max(
-  0,
-  num(process.env.CREDITS_SUBSCRIBER_MARKUP_PCT, 7),
-);
 
 /** Balance at or below which the low-balance webhook fires (USD). */
 export const CREDITS_LOW_THRESHOLD_USD = Math.max(
@@ -104,32 +92,56 @@ export const getCreditsPriceId = (): string => {
   return id;
 };
 
-export type CreditPricing = { priceId: string; markupPct: number };
-
-type LicenseTier = { subscriptionStatus?: SubscriptionStatus | null };
-
-/** The subscriber Price applies: ACTIVE paid plan AND that Price configured.
- *  Without it subscribers pay the standard Price, so the quote and the
- *  charge never disagree. */
-const subscriberPriceIdFor = (license: LicenseTier): string | null => {
-  const id = process.env.STRIPE_CREDITS_SUBSCRIBER_PRICE_ID?.trim();
-  return license.subscriptionStatus === SubscriptionStatus.ACTIVE && id
-    ? id
-    : null;
+type LicenseTier = {
+  subscriptionStatus?: SubscriptionStatus | null;
+  planType?: PlanType | null;
 };
 
-/** The fee an org is quoted. Needs no Price (the balance screen). */
-export const markupPctFor = (license: LicenseTier): number =>
-  subscriberPriceIdFor(license)
-    ? CREDITS_SUBSCRIBER_MARKUP_PCT
-    : CREDITS_MARKUP_PCT;
+/** A paying subscriber: ACTIVE on a paid plan. The free plan is ACTIVE too
+ *  (`migrateToFreePlan`), and does not count. */
+export const isCreditSubscriber = (license: LicenseTier): boolean =>
+  license.subscriptionStatus === SubscriptionStatus.ACTIVE &&
+  license.planType !== PlanType.FREE_BYOK;
 
-/** The Price and fee an org buys credits at. Throws
- *  `CreditsPriceNotConfiguredError` when the standard Price is missing. */
-export const creditPricingFor = (license: LicenseTier): CreditPricing => ({
-  priceId: subscriberPriceIdFor(license) ?? getCreditsPriceId(),
-  markupPct: markupPctFor(license),
-});
+/**
+ * The credit Price an org buys at. Subscribers get the subscriber Price when
+ * it is configured, else the standard one. Throws
+ * `CreditsPriceNotConfiguredError` when the standard Price is needed and
+ * missing.
+ */
+export const creditPriceIdFor = (license: LicenseTier): string => {
+  const subscriberPriceId =
+    process.env.STRIPE_CREDITS_SUBSCRIBER_PRICE_ID?.trim();
+  if (isCreditSubscriber(license) && subscriberPriceId) {
+    return subscriberPriceId;
+  }
+  return getCreditsPriceId();
+};
+
+/**
+ * The fee a credit Price embeds, in percent: one unit is US$1 of credit, so
+ * a USD unit amount of 110 cents is a 10% fee. Read from the USD amount
+ * (the default currency, or the USD currency option). Throws when the Price
+ * has no USD amount: a quote must not be guessed.
+ */
+export const markupPctOfPrice = (
+  price: Pick<Stripe.Price, "id" | "currency" | "unit_amount" | "unit_amount_decimal" | "currency_options">,
+): number => {
+  const usd =
+    price.currency?.toLowerCase() === "usd"
+      ? { unit_amount: price.unit_amount, unit_amount_decimal: price.unit_amount_decimal }
+      : price.currency_options?.usd;
+  const cents =
+    typeof usd?.unit_amount === "number"
+      ? usd.unit_amount
+      : Number(usd?.unit_amount_decimal);
+  if (!Number.isFinite(cents) || cents < 100) {
+    throw new Error(
+      `Credit Price ${price.id} has no USD amount of at least US$1 per unit`,
+    );
+  }
+  return Math.round((cents - 100) * 100) / 100;
+};
 
 /** What the customer pays (USD, 2 decimals) for `creditUsd` of credit. */
 export const chargeForCredit = (creditUsd: number, markupPct: number): number =>

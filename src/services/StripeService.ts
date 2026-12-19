@@ -9,9 +9,10 @@ import { CreditService } from "./CreditService";
 import { AutoTopUpService } from "./AutoTopUpService";
 import {
   chargeForCredit,
-  creditPricingFor,
+  creditPriceIdFor,
   getCreditsPriceId,
   LEGACY_AUTO_TOPUP_MARKUP_PCT,
+  markupPctOfPrice,
 } from "../config/creditPricing";
 import { OrganizationLicense } from "../entities/OrganizationLicense";
 import { ConnectionLicense } from "../entities/ConnectionLicense";
@@ -256,6 +257,19 @@ export class StripeService {
     return price;
   }
 
+  /**
+   * The Price an org buys credits at and the fee it embeds. The one place a
+   * quote or a charge gets its fee: read from the Price itself, so what the
+   * org is told is what Stripe charges.
+   */
+  static async creditPricingFor(
+    license: Pick<OrganizationLicense, "subscriptionStatus" | "planType">,
+  ): Promise<{ priceId: string; price: Stripe.Price; markupPct: number }> {
+    const priceId = creditPriceIdFor(license);
+    const price = await this.getCreditsPrice(priceId);
+    return { priceId, price, markupPct: markupPctOfPrice(price) };
+  }
+
   /** Drop the cached credit Prices (tests, or after editing a Price). */
   static resetCreditsPriceCache(): void {
     creditsPriceCache.clear();
@@ -308,8 +322,8 @@ export class StripeService {
       throw new Error("Organização não encontrada");
     }
 
-    // Subscribers buy through their own Price at their fee.
-    const { priceId, markupPct } = creditPricingFor(license);
+    // Subscribers buy through their own Price; the fee is the Price's.
+    const { priceId, price, markupPct } = await this.creditPricingFor(license);
     const chargeUsd = chargeForCredit(creditUsd, markupPct);
 
     // Stripe locks a customer to the currency they already pay in, so pin the
@@ -318,7 +332,6 @@ export class StripeService {
     // then localizes from the buyer's location.
     const currency = await this.creditCurrencyOf(license);
     if (currency) {
-      const price = await this.getCreditsPrice(priceId);
       if (creditUnitAmount(price, currency) === null) {
         throw new CreditCurrencyNotSupportedError(currency, priceId);
       }
@@ -454,11 +467,12 @@ export class StripeService {
     /** Whole dollars of credit: the quantity of the credit Price. */
     creditUsd: number;
   }): Promise<Stripe.PaymentIntentCreateParams> {
-    // Priced like a Checkout for the same org: subscribers at their fee.
-    const { priceId, markupPct } = creditPricingFor(input.license);
+    // Priced like a Checkout for the same org: subscribers at their Price.
+    const { priceId, price, markupPct } = await this.creditPricingFor(
+      input.license,
+    );
     const chargeUsd = chargeForCredit(input.creditUsd, markupPct);
     const customer = await this.ensureCustomer(input.license);
-    const price = await this.getCreditsPrice(priceId);
     const currency =
       (await this.creditCurrencyOf(input.license)) ??
       price.currency.toLowerCase();

@@ -54,6 +54,9 @@ jest.mock("../config/utils/cache", () => ({ clearCacheByPrefix: jest.fn() }));
 // Auto top-up is its own module (own spec); here it only needs to answer
 // the trigger question and be observable when the debit claims an attempt.
 const autoTopUpDecision = { value: false };
+jest.mock("./StripeService", () => ({
+  StripeService: { creditPricingFor: jest.fn() },
+}));
 jest.mock("./AutoTopUpService", () => ({
   AutoTopUpService: {
     stateOf: () => ({
@@ -606,5 +609,39 @@ describe("listLedger — cursor precision", () => {
     expect(main.andWhere).toHaveBeenCalledWith({
       createdAt: expect.anything(),
     });
+  });
+});
+
+describe("getBalance — the fee quoted", () => {
+  const { OrganizationLicenseRepository } = jest.requireMock(
+    "../repositories/OrganizationLicenseRepository",
+  );
+  const { StripeService } = jest.requireMock("./StripeService");
+  beforeEach(() => {
+    const qb: Record<string, jest.Mock> = {};
+    for (const m of ["select", "addSelect", "where", "andWhere", "groupBy"]) {
+      qb[m] = jest.fn(() => qb);
+    }
+    qb.getRawMany = jest.fn(async () => []);
+    (CreditLedgerRepository.createQueryBuilder as jest.Mock).mockReturnValue(qb);
+    OrganizationLicenseRepository.findOne.mockResolvedValue(
+      license({ subscriptionStatus: "active", planType: "teams_byok" }),
+    );
+  });
+
+  it("quotes the fee of the Price the org buys at", async () => {
+    StripeService.creditPricingFor.mockResolvedValue({ markupPct: 7 });
+    const balance = await CreditService.getBalance("org-1", "team-1");
+    expect(StripeService.creditPricingFor).toHaveBeenCalledWith(
+      expect.objectContaining({ subscriptionStatus: "active" }),
+    );
+    expect(balance?.markupPct).toBe(7);
+  });
+
+  it("quotes no fee when the Price cannot be read, and still answers", async () => {
+    StripeService.creditPricingFor.mockRejectedValue(new Error("stripe down"));
+    const balance = await CreditService.getBalance("org-1", "team-1");
+    expect(balance?.markupPct).toBeUndefined();
+    expect(balance?.balanceUsd).toBe(10);
   });
 });

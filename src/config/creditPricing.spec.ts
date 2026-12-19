@@ -1,19 +1,18 @@
-import { SubscriptionStatus } from "../entities/OrganizationLicense";
+import { PlanType, SubscriptionStatus } from "../entities/OrganizationLicense";
 import {
   chargeForCredit,
-  CREDITS_MARKUP_PCT,
-  CREDITS_SUBSCRIBER_MARKUP_PCT,
-  creditPricingFor,
+  creditPriceIdFor,
   CreditsPriceNotConfiguredError,
-  markupPctFor,
+  isCreditSubscriber,
+  markupPctOfPrice,
 } from "./creditPricing";
 
 /**
- * Two fees: 7% for subscribers (ACTIVE paid plan), 10% for everyone else.
- * Each fee has its own Stripe Price, and the quote must always be the fee of
- * the Price that will be charged.
+ * Subscribers (ACTIVE paid plan) buy credits through their own Price; every
+ * other org through the standard one. The fee is read from the Price that
+ * will be charged, so the quote cannot disagree with the charge.
  */
-describe("credit pricing per org", () => {
+describe("credit Price per org", () => {
   const env = { ...process.env };
   beforeEach(() => {
     process.env.STRIPE_CREDITS_PRICE_ID = "price_standard";
@@ -23,18 +22,23 @@ describe("credit pricing per org", () => {
     process.env = env;
   });
 
-  it("defaults to 10% standard and 7% for subscribers", () => {
-    expect(CREDITS_MARKUP_PCT).toBe(10);
-    expect(CREDITS_SUBSCRIBER_MARKUP_PCT).toBe(7);
+  it.each([
+    PlanType.TEAMS_BYOK,
+    PlanType.TEAMS_MANAGED_ANNUAL,
+    PlanType.ENTERPRISE_MANAGED,
+  ])("gives an active %s subscriber the subscriber Price", (planType) => {
+    const license = { subscriptionStatus: SubscriptionStatus.ACTIVE, planType };
+    expect(isCreditSubscriber(license)).toBe(true);
+    expect(creditPriceIdFor(license)).toBe("price_subscriber");
   });
 
-  it("gives an active subscriber the subscriber Price at 7%", () => {
-    const active = { subscriptionStatus: SubscriptionStatus.ACTIVE };
-    expect(creditPricingFor(active)).toEqual({
-      priceId: "price_subscriber",
-      markupPct: 7,
-    });
-    expect(markupPctFor(active)).toBe(7);
+  it("does not count the free plan, which is ACTIVE too", () => {
+    const free = {
+      subscriptionStatus: SubscriptionStatus.ACTIVE,
+      planType: PlanType.FREE_BYOK,
+    };
+    expect(isCreditSubscriber(free)).toBe(false);
+    expect(creditPriceIdFor(free)).toBe("price_standard");
   });
 
   it.each([
@@ -44,32 +48,70 @@ describe("credit pricing per org", () => {
     SubscriptionStatus.EXPIRED,
     null,
     undefined,
-  ])("charges %s the standard Price at 10%%", (subscriptionStatus) => {
-    expect(creditPricingFor({ subscriptionStatus })).toEqual({
-      priceId: "price_standard",
-      markupPct: 10,
-    });
-    expect(markupPctFor({ subscriptionStatus })).toBe(10);
+  ])("gives %s the standard Price", (subscriptionStatus) => {
+    const license = { subscriptionStatus, planType: PlanType.TEAMS_BYOK };
+    expect(isCreditSubscriber(license)).toBe(false);
+    expect(creditPriceIdFor(license)).toBe("price_standard");
   });
 
-  it("charges subscribers the standard Price and quotes its fee when the subscriber Price is not set", () => {
+  it("gives subscribers the standard Price when the subscriber Price is not set", () => {
     delete process.env.STRIPE_CREDITS_SUBSCRIBER_PRICE_ID;
-    const active = { subscriptionStatus: SubscriptionStatus.ACTIVE };
-    expect(creditPricingFor(active)).toEqual({
-      priceId: "price_standard",
-      markupPct: 10,
-    });
-    expect(markupPctFor(active)).toBe(10);
+    expect(
+      creditPriceIdFor({
+        subscriptionStatus: SubscriptionStatus.ACTIVE,
+        planType: PlanType.TEAMS_BYOK,
+      }),
+    ).toBe("price_standard");
   });
 
-  it("refuses to price a non-subscriber when the standard Price is missing", () => {
+  it("refuses when the standard Price is needed and missing", () => {
     delete process.env.STRIPE_CREDITS_PRICE_ID;
     expect(() =>
-      creditPricingFor({ subscriptionStatus: SubscriptionStatus.TRIAL }),
+      creditPriceIdFor({ subscriptionStatus: SubscriptionStatus.TRIAL }),
     ).toThrow(CreditsPriceNotConfiguredError);
   });
+});
 
-  it("charges the credit plus the given fee, to the cent", () => {
+describe("markupPctOfPrice", () => {
+  const price = (over: Record<string, unknown>) =>
+    ({ id: "price_x", currency: "usd", ...over }) as never;
+
+  it("reads the fee from the USD amount per US$1 of credit", () => {
+    expect(markupPctOfPrice(price({ unit_amount: 110 }))).toBe(10);
+    expect(markupPctOfPrice(price({ unit_amount: 107 }))).toBe(7);
+    expect(markupPctOfPrice(price({ unit_amount: 100 }))).toBe(0);
+  });
+
+  it("reads a decimal-only amount", () => {
+    expect(
+      markupPctOfPrice(
+        price({ unit_amount: null, unit_amount_decimal: "107.5" }),
+      ),
+    ).toBe(7.5);
+  });
+
+  it("reads the USD currency option when the default currency is not USD", () => {
+    expect(
+      markupPctOfPrice(
+        price({
+          currency: "brl",
+          unit_amount: 598,
+          currency_options: { usd: { unit_amount: 110 } },
+        }),
+      ),
+    ).toBe(10);
+  });
+
+  it("refuses to guess when the Price has no USD amount", () => {
+    expect(() =>
+      markupPctOfPrice(price({ currency: "brl", unit_amount: 598 })),
+    ).toThrow(/no USD amount/);
+    expect(() => markupPctOfPrice(price({ unit_amount: 90 }))).toThrow();
+  });
+});
+
+describe("chargeForCredit", () => {
+  it("charges the credit plus the fee, to the cent", () => {
     expect(chargeForCredit(15, 10)).toBe(16.5);
     expect(chargeForCredit(15, 7)).toBe(16.05);
   });

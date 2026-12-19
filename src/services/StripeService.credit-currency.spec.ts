@@ -217,9 +217,9 @@ describe("credit Checkout — line items and metadata", () => {
         organizationId: "org-1",
         teamId: "team-1",
         creditUsd: "15",
-        // Not a subscriber: the standard 10% fee.
-        chargeUsd: "16.5",
-        markupPct: "10",
+        // The fee is the Price's: this fixture is US$1.07.
+        chargeUsd: "16.05",
+        markupPct: "7",
         priceId: PRICE_ID,
       }),
     );
@@ -514,7 +514,7 @@ describe("webhook — a credit pack paid in BRL", () => {
   });
 });
 
-describe("subscriber fee — 7% for an ACTIVE plan, 10% for everyone else", () => {
+describe("subscriber Price — 7% for an ACTIVE paid plan, 10% for everyone else", () => {
   const SUBSCRIBER_PRICE_ID = "price_credits_subscriber";
   /** USD 1.10 (US$1 + 10%), BRL option R$5.98. */
   const standardPrice = () => ({
@@ -607,6 +607,24 @@ describe("subscriber fee — 7% for an ACTIVE plan, 10% for everyone else", () =
         chargeUsd: "53.5",
       }),
     );
+  });
+
+  it("sells a free-plan org (ACTIVE) the standard Price at 10%", async () => {
+    mockLicenseRepo.findOne.mockResolvedValue(
+      license({ subscriptionStatus: "active", planType: "free_byok" }),
+    );
+
+    const quote = await StripeService.createCreditCheckoutSession(
+      "org-1",
+      "team-1",
+      15,
+    );
+
+    expect(quote).toEqual(
+      expect.objectContaining({ chargeUsd: 16.5, markupPct: 10 }),
+    );
+    const [args] = mockStripe.checkoutCreate.mock.calls[0];
+    expect(args.line_items).toEqual([{ price: PRICE_ID, quantity: 15 }]);
   });
 
   it("auto top-up charges a canceled org the standard Price at 10%", async () => {

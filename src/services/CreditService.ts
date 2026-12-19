@@ -7,7 +7,6 @@ import {
   CREDITS_LOW_THRESHOLD_USD,
   CREDITS_MAX_PURCHASE_USD,
   CREDITS_MIN_PURCHASE_USD,
-  markupPctFor,
   roundUsd,
 } from "../config/creditPricing";
 import {
@@ -25,6 +24,7 @@ import {
   decideAutoTopUp,
   type AutoTopUpState,
 } from "./AutoTopUpService";
+import { StripeService } from "./StripeService";
 
 /** Postgres unique-violation SQLSTATE — the ledger's idempotency signal. */
 const UNIQUE_VIOLATION = "23505";
@@ -60,7 +60,9 @@ export type DebitResult = {
 export type CreditBalance = {
   balanceUsd: number;
   lowThresholdUsd: number;
-  markupPct: number;
+  /** The fee of the Price this org buys at. Absent when the Price cannot be
+   *  read: the UI then holds the top-up rather than guess a fee. */
+  markupPct?: number;
   packsUsd: number[];
   minPurchaseUsd: number;
   maxPurchaseUsd: number;
@@ -139,7 +141,13 @@ export class CreditService {
     return {
       balanceUsd: roundUsd(license.creditBalanceUsd ?? 0),
       lowThresholdUsd: CREDITS_LOW_THRESHOLD_USD,
-      markupPct: markupPctFor(license),
+      markupPct: await StripeService.creditPricingFor(license).then(
+        (p) => p.markupPct,
+        (err) => {
+          console.error("Could not read the credit Price for the quote", err);
+          return undefined;
+        },
+      ),
       packsUsd: CREDIT_PACKS_USD,
       minPurchaseUsd: CREDITS_MIN_PURCHASE_USD,
       maxPurchaseUsd: CREDITS_MAX_PURCHASE_USD,
