@@ -143,8 +143,13 @@ export class CreditService {
       lowThresholdUsd: CREDITS_LOW_THRESHOLD_USD,
       markupPct: await StripeService.creditPricingFor(license).then(
         (p) => p.markupPct,
-        (err) => {
-          console.error("Could not read the credit Price for the quote", err);
+        (err: unknown) => {
+          // Message and code only: a Stripe error object carries the raw
+          // request and response.
+          const e = err as { message?: string; code?: string } | null;
+          console.error(
+            `Could not read the credit Price for the quote: ${e?.code ?? ""} ${e?.message ?? String(err)}`.trim(),
+          );
           return undefined;
         },
       ),

@@ -639,9 +639,20 @@ describe("getBalance — the fee quoted", () => {
   });
 
   it("quotes no fee when the Price cannot be read, and still answers", async () => {
-    StripeService.creditPricingFor.mockRejectedValue(new Error("stripe down"));
+    const err = Object.assign(new Error("stripe down"), {
+      code: "api_error",
+      headers: { authorization: "Bearer sk_test_secret" },
+    });
+    StripeService.creditPricingFor.mockRejectedValue(err);
+    const log = jest.spyOn(console, "error").mockImplementation(() => {});
     const balance = await CreditService.getBalance("org-1", "team-1");
     expect(balance?.markupPct).toBeUndefined();
     expect(balance?.balanceUsd).toBe(10);
+    // Only the message reaches the log, never the error object.
+    expect(log).toHaveBeenCalledWith(
+      "Could not read the credit Price for the quote: api_error stripe down",
+    );
+    expect(JSON.stringify(log.mock.calls)).not.toContain("sk_test_secret");
+    log.mockRestore();
   });
 });
