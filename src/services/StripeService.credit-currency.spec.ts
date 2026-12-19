@@ -64,6 +64,13 @@ const mockAttachPaymentMethod = jest.fn();
 jest.mock("./AutoTopUpService", () => ({
   AutoTopUpService: { attachPaymentMethod: mockAttachPaymentMethod },
 }));
+// No organization in these tests is being deleted.
+jest.mock("./organizationDeletion", () => ({
+  organizationDeletion: {
+    assertNotFrozen: jest.fn(async () => undefined),
+    interceptWebhook: jest.fn(async () => false),
+  },
+}));
 
 import {
   CreditCurrencyNotSupportedError,

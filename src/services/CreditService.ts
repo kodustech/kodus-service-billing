@@ -26,6 +26,7 @@ import {
   decideAutoTopUp,
   type AutoTopUpState,
 } from "./AutoTopUpService";
+import { organizationDeletion } from "./organizationDeletion";
 
 /** Postgres unique-violation SQLSTATE — the ledger's idempotency signal. */
 const UNIQUE_VIOLATION = "23505";
@@ -332,6 +333,9 @@ export class CreditService {
     teamId?: string;
     entries: DebitEntryInput[];
   }): Promise<DebitResult> {
+    // A deleting organization takes no new usage and claims no top-up.
+    await organizationDeletion.assertNotFrozen(input.organizationId);
+
     const entries = (input.entries ?? []).filter(
       (e) =>
         e &&

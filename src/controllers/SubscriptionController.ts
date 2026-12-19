@@ -8,6 +8,7 @@ import { PlanCatalogService } from "../services/PlanCatalogService";
 import { AutoTopUpService, PendingAutoTopUpError } from "../services/AutoTopUpService";
 import { CreditService } from "../services/CreditService";
 import { ConnectionLicenseService } from "../services/ConnectionLicenseService";
+import { OrganizationDeletingError } from "../services/OrganizationDeletionService";
 
 /** A connection id from a query or body; anything but a non-empty string is absent. */
 const connectionIdOf = (value: unknown): string | undefined =>
@@ -18,6 +19,10 @@ const errorSummary = (error: unknown) =>
     error instanceof Error
         ? { name: error.name, message: error.message }
         : { message: String(error) };
+
+/** The organization is being deleted: nothing new is bought or debited. */
+const deleting = (res: Response) =>
+    res.status(409).json({ error: "ORGANIZATION_DELETING" });
 
 export class SubscriptionController {
     static async createTrial(req: Request, res: Response): Promise<Response> {
@@ -88,6 +93,7 @@ export class SubscriptionController {
 
             return res.json({ url: checkoutUrl });
         } catch (error) {
+            if (error instanceof OrganizationDeletingError) return deleting(res);
             if (error instanceof CheckoutRetryError) {
                 return res
                     .status(409)
@@ -687,7 +693,8 @@ export class SubscriptionController {
             const status =
                 code === "LICENSE_NOT_FOUND"
                     ? 404
-                    : code === "NO_PAYMENT_METHOD"
+                    : code === "NO_PAYMENT_METHOD" ||
+                        code === "ORGANIZATION_DELETING"
                       ? 409
                       : 400;
             return res.status(status).json({ error: code });
@@ -719,6 +726,7 @@ export class SubscriptionController {
             );
             return res.json({ url });
         } catch (error) {
+            if (error instanceof OrganizationDeletingError) return deleting(res);
             console.error("Erro ao criar sessão de cartão:", error);
             return res
                 .status(500)
@@ -782,6 +790,7 @@ export class SubscriptionController {
 
             return res.json({ url, ...CreditService.quote(amount) });
         } catch (error) {
+            if (error instanceof OrganizationDeletingError) return deleting(res);
             const code = (error as { code?: string } | null)?.code;
             if (code === "CREDITS_PRICE_NOT_CONFIGURED") {
                 console.error(
@@ -892,6 +901,7 @@ export class SubscriptionController {
 
             return res.json(result);
         } catch (error) {
+            if (error instanceof OrganizationDeletingError) return deleting(res);
             if ((error as Error)?.message === "LICENSE_NOT_FOUND") {
                 return res.status(404).json({ error: "Licença não encontrada" });
             }

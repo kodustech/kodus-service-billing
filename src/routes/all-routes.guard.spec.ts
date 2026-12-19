@@ -24,8 +24,8 @@ import {
  *
  * Controller and cache are stubbed (they need Postgres, Redis and Stripe).
  */
-jest.mock("../controllers/SubscriptionController", () => ({
-  SubscriptionController: new Proxy(
+const mockController = () =>
+  new Proxy(
     {},
     {
       get:
@@ -34,7 +34,12 @@ jest.mock("../controllers/SubscriptionController", () => ({
           res.status(200).json({ stub: true });
         },
     },
-  ),
+  );
+jest.mock("../controllers/SubscriptionController", () => ({
+  SubscriptionController: mockController(),
+}));
+jest.mock("../controllers/OrganizationDeletionController", () => ({
+  OrganizationDeletionController: mockController(),
 }));
 
 jest.mock("../middlewares/cacheMiddleware", () => ({
