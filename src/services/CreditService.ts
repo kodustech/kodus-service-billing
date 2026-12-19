@@ -144,11 +144,11 @@ export class CreditService {
       markupPct: await StripeService.creditPricingFor(license).then(
         (p) => p.markupPct,
         (err: unknown) => {
-          // Message and code only: a Stripe error object carries the raw
-          // request and response.
-          const e = err as { message?: string; code?: string } | null;
+          // Type and code only: the error object carries the raw request and
+          // response, and even a message can echo a credential.
+          const e = err as { type?: string; code?: string } | null;
           console.error(
-            `Could not read the credit Price for the quote: ${e?.code ?? ""} ${e?.message ?? String(err)}`.trim(),
+            `Could not read the credit Price for the quote (type=${e?.type ?? "unknown"}, code=${e?.code ?? "none"})`,
           );
           return undefined;
         },

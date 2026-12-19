@@ -639,8 +639,9 @@ describe("getBalance — the fee quoted", () => {
   });
 
   it("quotes no fee when the Price cannot be read, and still answers", async () => {
-    const err = Object.assign(new Error("stripe down"), {
-      code: "api_error",
+    const err = Object.assign(new Error("Invalid API Key: sk_test_secret"), {
+      type: "StripeAuthenticationError",
+      code: "api_key_invalid",
       headers: { authorization: "Bearer sk_test_secret" },
     });
     StripeService.creditPricingFor.mockRejectedValue(err);
@@ -650,7 +651,7 @@ describe("getBalance — the fee quoted", () => {
     expect(balance?.balanceUsd).toBe(10);
     // Only the message reaches the log, never the error object.
     expect(log).toHaveBeenCalledWith(
-      "Could not read the credit Price for the quote: api_error stripe down",
+      "Could not read the credit Price for the quote (type=StripeAuthenticationError, code=api_key_invalid)",
     );
     expect(JSON.stringify(log.mock.calls)).not.toContain("sk_test_secret");
     log.mockRestore();
