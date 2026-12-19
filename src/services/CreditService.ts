@@ -5,10 +5,9 @@ import { clearCacheByPrefix } from "../config/utils/cache";
 import {
   CREDIT_PACKS_USD,
   CREDITS_LOW_THRESHOLD_USD,
-  CREDITS_MARKUP_PCT,
   CREDITS_MAX_PURCHASE_USD,
   CREDITS_MIN_PURCHASE_USD,
-  chargeForCredit,
+  markupPctFor,
   roundUsd,
 } from "../config/creditPricing";
 import {
@@ -140,7 +139,7 @@ export class CreditService {
     return {
       balanceUsd: roundUsd(license.creditBalanceUsd ?? 0),
       lowThresholdUsd: CREDITS_LOW_THRESHOLD_USD,
-      markupPct: CREDITS_MARKUP_PCT,
+      markupPct: markupPctFor(license),
       packsUsd: CREDIT_PACKS_USD,
       minPurchaseUsd: CREDITS_MIN_PURCHASE_USD,
       maxPurchaseUsd: CREDITS_MAX_PURCHASE_USD,
@@ -535,20 +534,6 @@ export class CreditService {
 
     clearCacheByPrefix("org-license");
     return outcome;
-  }
-
-  /** The USD charge for a credit amount — surfaced to the UI. A BRL customer
-   *  pays the Price's BRL option instead; Checkout shows that amount. */
-  static quote(creditUsd: number): {
-    creditUsd: number;
-    chargeUsd: number;
-    markupPct: number;
-  } {
-    return {
-      creditUsd,
-      chargeUsd: chargeForCredit(creditUsd),
-      markupPct: CREDITS_MARKUP_PCT,
-    };
   }
 }
 

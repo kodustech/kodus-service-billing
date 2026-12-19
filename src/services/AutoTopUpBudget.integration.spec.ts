@@ -14,7 +14,9 @@ import {
 
 jest.mock("./StripeService", () => ({
   StripeService: {
-    autoTopUpRequest: jest.fn(async ({ creditUsd, chargeUsd }) => ({
+    autoTopUpRequest: jest.fn(async ({ creditUsd }) => {
+      const chargeUsd = Math.round(creditUsd * 107) / 100;
+      return {
       amount: Math.round(chargeUsd * 100),
       currency: "usd",
       customer: "cus_test",
@@ -22,7 +24,8 @@ jest.mock("./StripeService", () => ({
       off_session: true,
       confirm: true,
       metadata: { creditUsd: String(creditUsd), chargeUsd: String(chargeUsd) },
-    })),
+      };
+    }),
     legacyAutoTopUpRequest: jest.fn(async ({ creditUsd, chargeUsd }) => ({
       amount: Math.round(chargeUsd * 100),
       currency: "usd",

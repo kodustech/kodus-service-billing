@@ -774,13 +774,14 @@ export class SubscriptionController {
                 });
             }
 
-            const url = await StripeService.createCreditCheckoutSession(
-                organizationId,
-                teamId,
-                amount,
-            );
+            const { url, chargeUsd, markupPct } =
+                await StripeService.createCreditCheckoutSession(
+                    organizationId,
+                    teamId,
+                    amount,
+                );
 
-            return res.json({ url, ...CreditService.quote(amount) });
+            return res.json({ url, creditUsd: amount, chargeUsd, markupPct });
         } catch (error) {
             const code = (error as { code?: string } | null)?.code;
             if (code === "CREDITS_PRICE_NOT_CONFIGURED") {

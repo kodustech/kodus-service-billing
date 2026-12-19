@@ -217,8 +217,9 @@ describe("credit Checkout — line items and metadata", () => {
         organizationId: "org-1",
         teamId: "team-1",
         creditUsd: "15",
-        chargeUsd: "16.05",
-        markupPct: "7",
+        // Not a subscriber: the standard 10% fee.
+        chargeUsd: "16.5",
+        markupPct: "10",
         priceId: PRICE_ID,
       }),
     );
@@ -253,7 +254,6 @@ describe("auto top-up — charged in the customer's currency", () => {
       license: license(over) as any,
       paymentMethodId: "pm_1",
       creditUsd,
-      chargeUsd: Math.round(creditUsd * 107) / 100,
     });
 
   it("prices a USD customer at creditUsd × the Price's default unit amount", async () => {
@@ -511,5 +511,138 @@ describe("webhook — a credit pack paid in BRL", () => {
     expect(mockApplyPurchase).toHaveBeenCalledWith(
       expect.objectContaining({ creditUsd: 15, usageKey: "stripe:checkout:cs_brl_2" }),
     );
+  });
+});
+
+describe("subscriber fee — 7% for an ACTIVE plan, 10% for everyone else", () => {
+  const SUBSCRIBER_PRICE_ID = "price_credits_subscriber";
+  /** USD 1.10 (US$1 + 10%), BRL option R$5.98. */
+  const standardPrice = () => ({
+    ...creditPrice(),
+    unit_amount: 110,
+    unit_amount_decimal: "110",
+    currency_options: {
+      usd: { unit_amount: 110, unit_amount_decimal: "110" },
+      brl: { unit_amount: 598, unit_amount_decimal: "598" },
+    },
+  });
+  const subscriberPrice = () => ({ ...creditPrice(), id: SUBSCRIBER_PRICE_ID });
+
+  beforeEach(() => {
+    process.env.STRIPE_CREDITS_SUBSCRIBER_PRICE_ID = SUBSCRIBER_PRICE_ID;
+    mockStripe.pricesRetrieve.mockImplementation(async (id: string) =>
+      id === SUBSCRIBER_PRICE_ID ? subscriberPrice() : standardPrice(),
+    );
+    mockStripe.customersRetrieve.mockResolvedValue(
+      customer({ currency: "usd" }),
+    );
+  });
+  afterEach(() => {
+    delete process.env.STRIPE_CREDITS_SUBSCRIBER_PRICE_ID;
+  });
+
+  it("sells an active subscriber the subscriber Price at 7%", async () => {
+    mockLicenseRepo.findOne.mockResolvedValue(
+      license({ subscriptionStatus: "active" }),
+    );
+
+    const quote = await StripeService.createCreditCheckoutSession(
+      "org-1",
+      "team-1",
+      15,
+    );
+
+    expect(quote).toEqual({
+      url: "https://checkout.stripe.com/c/pay/cs_test_1",
+      chargeUsd: 16.05,
+      markupPct: 7,
+    });
+    const [args] = mockStripe.checkoutCreate.mock.calls[0];
+    expect(args.line_items).toEqual([
+      { price: SUBSCRIBER_PRICE_ID, quantity: 15 },
+    ]);
+    expect(args.metadata).toEqual(
+      expect.objectContaining({
+        priceId: SUBSCRIBER_PRICE_ID,
+        markupPct: "7",
+        chargeUsd: "16.05",
+      }),
+    );
+  });
+
+  it("sells a trial org the standard Price at 10%", async () => {
+    mockLicenseRepo.findOne.mockResolvedValue(
+      license({ subscriptionStatus: "trial" }),
+    );
+
+    const quote = await StripeService.createCreditCheckoutSession(
+      "org-1",
+      "team-1",
+      15,
+    );
+
+    expect(quote).toEqual(
+      expect.objectContaining({ chargeUsd: 16.5, markupPct: 10 }),
+    );
+    const [args] = mockStripe.checkoutCreate.mock.calls[0];
+    expect(args.line_items).toEqual([{ price: PRICE_ID, quantity: 15 }]);
+    expect(args.metadata).toEqual(
+      expect.objectContaining({ priceId: PRICE_ID, markupPct: "10" }),
+    );
+  });
+
+  it("auto top-up charges an active subscriber from the subscriber Price", async () => {
+    const params = await StripeService.autoTopUpRequest({
+      license: license({ subscriptionStatus: "active" }) as any,
+      paymentMethodId: "pm_1",
+      creditUsd: 50,
+    });
+
+    expect(params.amount).toBe(5350); // 50 × 107
+    expect(params.description).toContain("includes 7% platform fee");
+    expect(params.metadata).toEqual(
+      expect.objectContaining({
+        priceId: SUBSCRIBER_PRICE_ID,
+        markupPct: "7",
+        chargeUsd: "53.5",
+      }),
+    );
+  });
+
+  it("auto top-up charges a canceled org the standard Price at 10%", async () => {
+    const params = await StripeService.autoTopUpRequest({
+      license: license({ subscriptionStatus: "canceled" }) as any,
+      paymentMethodId: "pm_1",
+      creditUsd: 50,
+    });
+
+    expect(params.amount).toBe(5500); // 50 × 110
+    expect(params.description).toContain("includes 10% platform fee");
+    expect(params.metadata).toEqual(
+      expect.objectContaining({
+        priceId: PRICE_ID,
+        markupPct: "10",
+        chargeUsd: "55",
+      }),
+    );
+  });
+
+  it("caches each Price on its own, so one org's fee never leaks into another's", async () => {
+    await StripeService.autoTopUpRequest({
+      license: license({ subscriptionStatus: "active" }) as any,
+      paymentMethodId: "pm_1",
+      creditUsd: 20,
+    });
+    const standard = await StripeService.autoTopUpRequest({
+      license: license({ subscriptionStatus: "trial" }) as any,
+      paymentMethodId: "pm_1",
+      creditUsd: 20,
+    });
+
+    expect(standard.amount).toBe(2200);
+    expect(mockStripe.pricesRetrieve.mock.calls.map(([id]) => id)).toEqual([
+      SUBSCRIBER_PRICE_ID,
+      PRICE_ID,
+    ]);
   });
 });

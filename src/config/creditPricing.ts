@@ -1,3 +1,5 @@
+import { SubscriptionStatus } from "../entities/OrganizationLicense";
+
 /**
  * Prepaid-credit commercial parameters ("Kodus as the provider").
  *
@@ -15,6 +17,12 @@
  * must match the markup the Price embeds: it only feeds the quote shown to
  * the UI and the purchase metadata, never the amount charged.
  *
+ * Two fees: subscribers (an ACTIVE paid plan) pay `CREDITS_SUBSCRIBER_MARKUP_PCT`
+ * through `STRIPE_CREDITS_SUBSCRIBER_PRICE_ID`; everyone else (trial, free,
+ * lapsed) pays `CREDITS_MARKUP_PCT` through `STRIPE_CREDITS_PRICE_ID`. Each
+ * pct must match the markup its Price embeds. `creditPricingFor` is the one
+ * place that picks; every quote and every charge goes through it.
+ *
  * Everything here is env-driven so pricing changes are a config change, not
  * a deploy. Parsed once at module load; invalid values fall back to defaults.
  */
@@ -24,10 +32,21 @@ const num = (raw: string | undefined, fallback: number): number => {
   return Number.isFinite(n) ? n : fallback;
 };
 
-/** Percentage added on top of the credit amount at checkout. */
+/** Fee added on top of the credit amount at checkout, for non-subscribers. */
 export const CREDITS_MARKUP_PCT = Math.max(
   0,
-  num(process.env.CREDITS_MARKUP_PCT, 7),
+  num(process.env.CREDITS_MARKUP_PCT, 10),
+);
+
+/** The fee every auto top-up claimed before requests were stored was sent
+ *  at. Their replay must rebuild that request byte for byte, whatever the
+ *  fees are now. */
+export const LEGACY_AUTO_TOPUP_MARKUP_PCT = 7;
+
+/** Fee for subscribers (ACTIVE paid plan). */
+export const CREDITS_SUBSCRIBER_MARKUP_PCT = Math.max(
+  0,
+  num(process.env.CREDITS_SUBSCRIBER_MARKUP_PCT, 7),
 );
 
 /** Balance at or below which the low-balance webhook fires (USD). */
@@ -85,9 +104,36 @@ export const getCreditsPriceId = (): string => {
   return id;
 };
 
+export type CreditPricing = { priceId: string; markupPct: number };
+
+type LicenseTier = { subscriptionStatus?: SubscriptionStatus | null };
+
+/** The subscriber Price applies: ACTIVE paid plan AND that Price configured.
+ *  Without it subscribers pay the standard Price, so the quote and the
+ *  charge never disagree. */
+const subscriberPriceIdFor = (license: LicenseTier): string | null => {
+  const id = process.env.STRIPE_CREDITS_SUBSCRIBER_PRICE_ID?.trim();
+  return license.subscriptionStatus === SubscriptionStatus.ACTIVE && id
+    ? id
+    : null;
+};
+
+/** The fee an org is quoted. Needs no Price (the balance screen). */
+export const markupPctFor = (license: LicenseTier): number =>
+  subscriberPriceIdFor(license)
+    ? CREDITS_SUBSCRIBER_MARKUP_PCT
+    : CREDITS_MARKUP_PCT;
+
+/** The Price and fee an org buys credits at. Throws
+ *  `CreditsPriceNotConfiguredError` when the standard Price is missing. */
+export const creditPricingFor = (license: LicenseTier): CreditPricing => ({
+  priceId: subscriberPriceIdFor(license) ?? getCreditsPriceId(),
+  markupPct: markupPctFor(license),
+});
+
 /** What the customer pays (USD, 2 decimals) for `creditUsd` of credit. */
-export const chargeForCredit = (creditUsd: number): number =>
-  Math.round(creditUsd * (1 + CREDITS_MARKUP_PCT / 100) * 100) / 100;
+export const chargeForCredit = (creditUsd: number, markupPct: number): number =>
+  Math.round(creditUsd * (1 + markupPct / 100) * 100) / 100;
 
 /** Round a ledger amount to the column's 6-decimal precision. */
 export const roundUsd = (value: number): number =>

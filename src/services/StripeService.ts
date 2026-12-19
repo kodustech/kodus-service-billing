@@ -9,8 +9,9 @@ import { CreditService } from "./CreditService";
 import { AutoTopUpService } from "./AutoTopUpService";
 import {
   chargeForCredit,
-  CREDITS_MARKUP_PCT,
+  creditPricingFor,
   getCreditsPriceId,
+  LEGACY_AUTO_TOPUP_MARKUP_PCT,
 } from "../config/creditPricing";
 import { OrganizationLicense } from "../entities/OrganizationLicense";
 import { ConnectionLicense } from "../entities/ConnectionLicense";
@@ -95,11 +96,11 @@ export function creditUnitAmount(
   return Number.isFinite(decimal) && decimal > 0 ? decimal : null;
 }
 
-let creditsPriceCache: {
-  id: string;
-  price: Stripe.Price;
-  expiresAt: number;
-} | null = null;
+/** One entry per credit Price id (standard and subscriber). */
+const creditsPriceCache = new Map<
+  string,
+  { price: Stripe.Price; expiresAt: number }
+>();
 
 export class StripeService {
   // Criar sessão de checkout para assinatura
@@ -239,30 +240,25 @@ export class StripeService {
    * Cached in memory for `CREDITS_PRICE_CACHE_TTL_MS`: auto top-ups read it
    * on every charge and the Price changes only when someone edits it.
    */
-  static async getCreditsPrice(): Promise<Stripe.Price> {
-    const id = getCreditsPriceId();
+  static async getCreditsPrice(
+    id: string = getCreditsPriceId(),
+  ): Promise<Stripe.Price> {
     const now = Date.now();
-    if (
-      creditsPriceCache &&
-      creditsPriceCache.id === id &&
-      creditsPriceCache.expiresAt > now
-    ) {
-      return creditsPriceCache.price;
-    }
+    const cached = creditsPriceCache.get(id);
+    if (cached && cached.expiresAt > now) return cached.price;
     const price = await stripe.prices.retrieve(id, {
       expand: ["currency_options"],
     });
-    creditsPriceCache = {
-      id,
+    creditsPriceCache.set(id, {
       price,
       expiresAt: now + CREDITS_PRICE_CACHE_TTL_MS,
-    };
+    });
     return price;
   }
 
-  /** Drop the cached credit Price (tests, or after editing the Price). */
+  /** Drop the cached credit Prices (tests, or after editing a Price). */
   static resetCreditsPriceCache(): void {
-    creditsPriceCache = null;
+    creditsPriceCache.clear();
   }
 
   /**
@@ -300,8 +296,9 @@ export class StripeService {
     organizationId: string,
     teamId: string,
     creditUsd: number
-  ): Promise<string> {
-    const priceId = getCreditsPriceId();
+  ): Promise<{ url: string; chargeUsd: number; markupPct: number }> {
+    // Fail before any lookup when credits are not sold at all.
+    getCreditsPriceId();
 
     const license = await OrganizationLicenseRepository.findOne({
       where: { organizationId, teamId },
@@ -311,7 +308,9 @@ export class StripeService {
       throw new Error("Organização não encontrada");
     }
 
-    const chargeUsd = chargeForCredit(creditUsd);
+    // Subscribers buy through their own Price at their fee.
+    const { priceId, markupPct } = creditPricingFor(license);
+    const chargeUsd = chargeForCredit(creditUsd, markupPct);
 
     // Stripe locks a customer to the currency they already pay in, so pin the
     // session to it and Stripe picks the matching currency option. A new
@@ -319,7 +318,7 @@ export class StripeService {
     // then localizes from the buyer's location.
     const currency = await this.creditCurrencyOf(license);
     if (currency) {
-      const price = await this.getCreditsPrice();
+      const price = await this.getCreditsPrice(priceId);
       if (creditUnitAmount(price, currency) === null) {
         throw new CreditCurrencyNotSupportedError(currency, priceId);
       }
@@ -349,7 +348,7 @@ export class StripeService {
         // currency, are the session's `amount_total` / `currency`, recorded on
         // the ledger entry by the webhook.
         chargeUsd: String(chargeUsd),
-        markupPct: String(CREDITS_MARKUP_PCT),
+        markupPct: String(markupPct),
         priceId,
         requestedCurrency: currency ?? "auto",
       },
@@ -367,7 +366,7 @@ export class StripeService {
       },
     });
 
-    return session.url || "";
+    return { url: session.url || "", chargeUsd, markupPct };
   }
 
   /**
@@ -452,14 +451,14 @@ export class StripeService {
   static async autoTopUpRequest(input: {
     license: OrganizationLicense;
     paymentMethodId: string;
-    /** USD-equivalent of the charge, for the metadata only. */
-    chargeUsd: number;
     /** Whole dollars of credit: the quantity of the credit Price. */
     creditUsd: number;
   }): Promise<Stripe.PaymentIntentCreateParams> {
-    const priceId = getCreditsPriceId();
+    // Priced like a Checkout for the same org: subscribers at their fee.
+    const { priceId, markupPct } = creditPricingFor(input.license);
+    const chargeUsd = chargeForCredit(input.creditUsd, markupPct);
     const customer = await this.ensureCustomer(input.license);
-    const price = await this.getCreditsPrice();
+    const price = await this.getCreditsPrice(priceId);
     const currency =
       (await this.creditCurrencyOf(input.license)) ??
       price.currency.toLowerCase();
@@ -474,14 +473,14 @@ export class StripeService {
       payment_method: input.paymentMethodId,
       off_session: true,
       confirm: true,
-      description: `Kodus credits auto top-up — $${input.creditUsd.toFixed(2)} (includes ${CREDITS_MARKUP_PCT}% platform fee)`,
+      description: `Kodus credits auto top-up — $${input.creditUsd.toFixed(2)} (includes ${markupPct}% platform fee)`,
       metadata: {
         kind: "credit_auto_topup",
         organizationId: input.license.organizationId,
         teamId: input.license.teamId,
         creditUsd: String(input.creditUsd),
-        chargeUsd: String(input.chargeUsd),
-        markupPct: String(CREDITS_MARKUP_PCT),
+        chargeUsd: String(chargeUsd),
+        markupPct: String(markupPct),
         priceId,
       },
     };
@@ -508,14 +507,14 @@ export class StripeService {
       payment_method: input.paymentMethodId,
       off_session: true,
       confirm: true,
-      description: `Kodus credits auto top-up — $${input.creditUsd.toFixed(2)} (includes ${CREDITS_MARKUP_PCT}% platform fee)`,
+      description: `Kodus credits auto top-up — $${input.creditUsd.toFixed(2)} (includes ${LEGACY_AUTO_TOPUP_MARKUP_PCT}% platform fee)`,
       metadata: {
         kind: "credit_auto_topup",
         organizationId: input.license.organizationId,
         teamId: input.license.teamId,
         creditUsd: String(input.creditUsd),
         chargeUsd: String(input.chargeUsd),
-        markupPct: String(CREDITS_MARKUP_PCT),
+        markupPct: String(LEGACY_AUTO_TOPUP_MARKUP_PCT),
       },
     };
   }

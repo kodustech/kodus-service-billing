@@ -116,9 +116,12 @@ beforeEach(() => {
   licenseRepo.save.mockClear();
   licenseUpdate.mockClear();
   (StripeService.createAutoTopUpIntent as jest.Mock).mockReset();
+  // The real one prices from the org's tier; these tests sit at 7%.
   (StripeService.autoTopUpRequest as jest.Mock)
     .mockReset()
-    .mockImplementation(async (i) => fakeRequest(i));
+    .mockImplementation(async (i) =>
+      fakeRequest({ ...i, chargeUsd: Math.round(i.creditUsd * 107) / 100 }),
+    );
   (StripeService.legacyAutoTopUpRequest as jest.Mock)
     .mockReset()
     .mockImplementation(async (i) => {
@@ -274,7 +277,6 @@ describe("charge — the off-session purchase", () => {
       expect.objectContaining({
         paymentMethodId: "pm_123",
         creditUsd: 50,
-        chargeUsd: 53.5, // 7% markup
       }),
     );
     expect(StripeService.createAutoTopUpIntent).toHaveBeenCalledWith(

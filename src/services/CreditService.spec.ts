@@ -201,14 +201,6 @@ describe("validatePurchaseAmount", () => {
   });
 });
 
-describe("quote", () => {
-  it("charges the credit amount plus the markup, to the cent", () => {
-    const q = CreditService.quote(100);
-    expect(q.creditUsd).toBe(100);
-    expect(q.chargeUsd).toBeCloseTo(100 * (1 + q.markupPct / 100), 2);
-  });
-});
-
 describe("debit", () => {
   it("applies each entry, decrements the balance and appends signed ledger rows", async () => {
     const lic = license({ creditBalanceUsd: 10 });
