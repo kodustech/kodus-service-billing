@@ -35,6 +35,7 @@ KEYS=(
 
     "/prod/kodus-service-billing/ADMIN_TOKEN"
 
+    "/prod/kodus-service-billing/KODUS_API_URL"
     "/prod/kodus-service-billing/API_BILLING_HOSTNAME_API_ORCHESTRATOR"
     "/prod/kodus-service-billing/API_BILLING_PORT_API_ORCHESTRATOR"
     "/prod/kodus-service-billing/GLOBAL_API_CONTAINER_NAME"

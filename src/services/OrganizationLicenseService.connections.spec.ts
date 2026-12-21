@@ -48,7 +48,7 @@ jest.mock("./ConnectionLicenseService", () => {
   };
 });
 jest.mock("../config/utils/cache", () => ({ clearCacheByPrefix: jest.fn() }));
-jest.mock("../config/utils/urlBuilder", () => ({ buildLogApiUrl: jest.fn() }));
+jest.mock("../config/utils/urlBuilder", () => ({ buildKodusApiUrl: jest.fn() }));
 jest.mock("axios", () => ({ post: jest.fn() }));
 jest.mock("./KodusNotificationClient", () => ({
   KodusNotificationClient: { notifyPlanChanged: jest.fn(async () => undefined) },
