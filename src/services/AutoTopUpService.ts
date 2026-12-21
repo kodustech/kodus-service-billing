@@ -7,6 +7,7 @@ import {
   CREDITS_LOW_THRESHOLD_USD,
   CREDITS_MIN_PURCHASE_USD,
   chargeForCredit,
+  LEGACY_AUTO_TOPUP_MARKUP_PCT,
   roundUsd,
 } from "../config/creditPricing";
 import { OrganizationLicense } from "../entities/OrganizationLicense";
@@ -536,7 +537,7 @@ export class AutoTopUpService {
           license,
           paymentMethodId: pm,
           creditUsd,
-          chargeUsd: chargeForCredit(creditUsd),
+          chargeUsd: chargeForCredit(creditUsd, LEGACY_AUTO_TOPUP_MARKUP_PCT),
         });
     } else {
       // A saved amount that is no longer purchasable (a config from before
@@ -562,7 +563,6 @@ export class AutoTopUpService {
         StripeService.autoTopUpRequest({
           license,
           paymentMethodId: pm,
-          chargeUsd: chargeForCredit(creditUsd),
           creditUsd,
         });
     }

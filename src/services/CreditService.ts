@@ -5,10 +5,8 @@ import { clearCacheByPrefix } from "../config/utils/cache";
 import {
   CREDIT_PACKS_USD,
   CREDITS_LOW_THRESHOLD_USD,
-  CREDITS_MARKUP_PCT,
   CREDITS_MAX_PURCHASE_USD,
   CREDITS_MIN_PURCHASE_USD,
-  chargeForCredit,
   roundUsd,
 } from "../config/creditPricing";
 import {
@@ -26,6 +24,7 @@ import {
   decideAutoTopUp,
   type AutoTopUpState,
 } from "./AutoTopUpService";
+import { StripeService } from "./StripeService";
 
 /** Postgres unique-violation SQLSTATE — the ledger's idempotency signal. */
 const UNIQUE_VIOLATION = "23505";
@@ -61,7 +60,9 @@ export type DebitResult = {
 export type CreditBalance = {
   balanceUsd: number;
   lowThresholdUsd: number;
-  markupPct: number;
+  /** The fee of the Price this org buys at. Absent when the Price cannot be
+   *  read: the UI then holds the top-up rather than guess a fee. */
+  markupPct?: number;
   packsUsd: number[];
   minPurchaseUsd: number;
   maxPurchaseUsd: number;
@@ -140,7 +141,18 @@ export class CreditService {
     return {
       balanceUsd: roundUsd(license.creditBalanceUsd ?? 0),
       lowThresholdUsd: CREDITS_LOW_THRESHOLD_USD,
-      markupPct: CREDITS_MARKUP_PCT,
+      markupPct: await StripeService.creditPricingFor(license).then(
+        (p) => p.markupPct,
+        (err: unknown) => {
+          // Type and code only: the error object carries the raw request and
+          // response, and even a message can echo a credential.
+          const e = err as { type?: string; code?: string } | null;
+          console.error(
+            `Could not read the credit Price for the quote (type=${e?.type ?? "unknown"}, code=${e?.code ?? "none"})`,
+          );
+          return undefined;
+        },
+      ),
       packsUsd: CREDIT_PACKS_USD,
       minPurchaseUsd: CREDITS_MIN_PURCHASE_USD,
       maxPurchaseUsd: CREDITS_MAX_PURCHASE_USD,
@@ -535,20 +547,6 @@ export class CreditService {
 
     clearCacheByPrefix("org-license");
     return outcome;
-  }
-
-  /** The USD charge for a credit amount — surfaced to the UI. A BRL customer
-   *  pays the Price's BRL option instead; Checkout shows that amount. */
-  static quote(creditUsd: number): {
-    creditUsd: number;
-    chargeUsd: number;
-    markupPct: number;
-  } {
-    return {
-      creditUsd,
-      chargeUsd: chargeForCredit(creditUsd),
-      markupPct: CREDITS_MARKUP_PCT,
-    };
   }
 }
 

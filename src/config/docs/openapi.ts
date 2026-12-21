@@ -366,7 +366,6 @@ export function buildOpenApiSpec() {
           required: [
             "balanceUsd",
             "lowThresholdUsd",
-            "markupPct",
             "packsUsd",
             "minPurchaseUsd",
             "maxPurchaseUsd",
@@ -376,7 +375,12 @@ export function buildOpenApiSpec() {
           properties: {
             balanceUsd: { type: "number", example: 42.517 },
             lowThresholdUsd: { type: "number", example: 5 },
-            markupPct: { type: "number", example: 7 },
+            markupPct: {
+              type: "number",
+              example: 10,
+              description:
+                "Fee of the credit Price this org buys at. Absent when the Price cannot be read.",
+            },
             packsUsd: {
               type: "array",
               items: { type: "number" },
