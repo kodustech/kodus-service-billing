@@ -152,7 +152,7 @@ export class KodusNotificationClient {
         return;
       }
 
-      const secret = process.env.KODUS_NOTIFICATION_WEBHOOK_SECRET;
+      const secret = (process.env.KODUS_NOTIFICATION_WEBHOOK_SECRET ?? "").trim();
       if (!secret) {
         console.error(
           `KodusNotificationClient: ${event} not sent to ${path}: KODUS_NOTIFICATION_WEBHOOK_SECRET not configured`

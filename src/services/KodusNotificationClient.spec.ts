@@ -280,6 +280,28 @@ describe("KodusNotificationClient", () => {
     });
   });
 
+  it("signs with the secret trimmed, like the API reads it", async () => {
+    process.env.KODUS_NOTIFICATION_WEBHOOK_SECRET = `  ${SECRET}\n`;
+
+    await KodusNotificationClient.notifyUserStatusChanged(seat);
+
+    const { rawBody, config } = sent();
+    const timestamp = config.headers["x-kodus-timestamp"];
+    expect(config.headers["x-kodus-signature"]).toBe(
+      createHmac("sha256", SECRET)
+        .update(
+          [
+            "POST",
+            "/billing/events/user-status-changed",
+            "",
+            timestamp,
+            rawBody,
+          ].join("\n"),
+        )
+        .digest("hex"),
+    );
+  });
+
   describe("missing configuration is logged, never silent", () => {
     it("logs a missing kodus-ai host and sends nothing", async () => {
       buildUrl.mockReturnValueOnce(null);
@@ -293,8 +315,12 @@ describe("KodusNotificationClient", () => {
       );
     });
 
-    it("logs a missing secret and sends nothing unsigned", async () => {
-      delete process.env.KODUS_NOTIFICATION_WEBHOOK_SECRET;
+    it.each([
+      ["missing", undefined],
+      ["blank", "   "],
+    ])("logs a %s secret and sends nothing unsigned", async (_label, value) => {
+      if (value === undefined) delete process.env.KODUS_NOTIFICATION_WEBHOOK_SECRET;
+      else process.env.KODUS_NOTIFICATION_WEBHOOK_SECRET = value;
       const log = jest.spyOn(console, "error").mockImplementation(() => undefined);
 
       await KodusNotificationClient.notifyPlanChanged({ organizationId: "org-1" });
