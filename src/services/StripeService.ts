@@ -163,7 +163,7 @@ export class StripeService {
       // subscription land on the same invoices and portal.
       ...(license.stripeCustomerId ? { customer: license.stripeCustomerId } : {}),
       success_url: frontendUrl("/setup/subscription/success?session_id={CHECKOUT_SESSION_ID}"),
-      cancel_url: frontendUrl("/setup/subscription/cancel"),
+      cancel_url: frontendUrl("/settings/subscription"),
       client_reference_id: organizationId,
       metadata: {
         organizationId: organizationId,
@@ -940,7 +940,7 @@ export class StripeService {
     }
 
     const customer = license.stripeCustomerId;
-    const return_url = frontendUrl("/setup/subscription");
+    const return_url = frontendUrl("/settings/subscription");
 
     const configuration = await PortalConfigurationService.resolve(
       customer,

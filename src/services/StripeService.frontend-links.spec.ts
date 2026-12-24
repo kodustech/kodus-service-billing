@@ -116,14 +116,14 @@ describe.each([
     portals.length = 0;
   });
 
-  it("returns a plan checkout to /setup/subscription", async () => {
+  it("returns a plan checkout to /setup/subscription/success or /settings/subscription", async () => {
     await StripeService.createCheckoutSession("org-1", 2, "team-1");
 
     expect(checkouts[0].success_url).toBe(
       "https://app.kodus.io/setup/subscription/success?session_id={CHECKOUT_SESSION_ID}",
     );
     expect(checkouts[0].cancel_url).toBe(
-      "https://app.kodus.io/setup/subscription/cancel",
+      "https://app.kodus.io/settings/subscription",
     );
   });
 
@@ -160,11 +160,11 @@ describe.each([
     ]);
   });
 
-  it("returns the Customer Portal to /setup/subscription", async () => {
+  it("returns the Customer Portal to /settings/subscription", async () => {
     await StripeService.createCustomerPortalSession("org-1", "team-1");
 
     expect(portals[0].return_url).toBe(
-      "https://app.kodus.io/setup/subscription",
+      "https://app.kodus.io/settings/subscription",
     );
   });
 });
