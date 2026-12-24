@@ -1,5 +1,8 @@
 const schedule = jest.fn();
 const resume = jest.fn();
+const findTrials = jest.fn();
+const findEarliest = jest.fn();
+const notify = jest.fn();
 jest.mock("node-cron", () => ({ __esModule: true, default: { schedule } }));
 jest.mock("../services/AutoTopUpService", () => ({
   AutoTopUpService: {
@@ -7,10 +10,16 @@ jest.mock("../services/AutoTopUpService", () => ({
   },
 }));
 jest.mock("../services/OrganizationLicenseService", () => ({
-  OrganizationLicenseService: {},
+  OrganizationLicenseService: {
+    findTrialsExpiringInWindow: (...args: unknown[]) => findTrials(...args),
+    findEarliestTrialEndByOrganization: (...args: unknown[]) =>
+      findEarliest(...args),
+  },
 }));
 jest.mock("../services/KodusNotificationClient", () => ({
-  KodusNotificationClient: {},
+  KodusNotificationClient: {
+    notifyTrialExpiring: (...args: unknown[]) => notify(...args),
+  },
 }));
 
 describe("monthly auto top-up resumption schedule", () => {
@@ -52,5 +61,203 @@ describe("monthly auto top-up resumption schedule", () => {
     } finally {
       log.mockRestore();
     }
+  });
+});
+
+describe("trial expiring reminder sweep", () => {
+  let sweep: () => Promise<void>;
+  type Row = { organizationId: string; teamId: string; trialEnd: Date | null };
+  // Every TRIAL row of the database, in or out of today's windows.
+  let allTrials: Row[];
+  // Rows each window returns, by daysAhead.
+  let windows: Record<number, Row[]>;
+  const at = (iso: string) => new Date(iso);
+  const row = (organizationId: string, teamId: string, trialEnd: string | null): Row => ({
+    organizationId,
+    teamId,
+    trialEnd: trialEnd ? at(trialEnd) : null,
+  });
+
+  beforeAll(() => {
+    // clearMocks dropped the registrations made by the first require.
+    jest.isolateModules(() => require("./index"));
+    const registration = schedule.mock.calls.find(
+      ([expression]) => expression === "0 12 * * *",
+    );
+    sweep = registration![1];
+  });
+
+  beforeEach(() => {
+    findTrials.mockReset();
+    findEarliest.mockReset();
+    notify.mockReset();
+    allTrials = [];
+    windows = { 7: [], 1: [] };
+    findTrials.mockImplementation(async (daysAhead: number) => windows[daysAhead] ?? []);
+    findEarliest.mockImplementation(async (organizationIds: string[]) => {
+      const earliest = new Map<string, Date>();
+      for (const trial of allTrials) {
+        if (!trial.trialEnd || !organizationIds.includes(trial.organizationId)) continue;
+        const current = earliest.get(trial.organizationId);
+        if (!current || trial.trialEnd < current) {
+          earliest.set(trial.organizationId, trial.trialEnd);
+        }
+      }
+      return earliest;
+    });
+    notify.mockResolvedValue(undefined);
+    jest.spyOn(console, "log").mockImplementation(() => undefined);
+  });
+  afterEach(() => jest.restoreAllMocks());
+
+  const inWindow = (daysAhead: number, ...rows: Row[]) => {
+    windows[daysAhead].push(...rows);
+    allTrials.push(...rows);
+  };
+  const notifiedFor = () =>
+    notify.mock.calls.map(([input]) => ({
+      organizationId: input.organizationId,
+      teamId: input.teamId,
+      trialEndsAt: input.trialEndsAt,
+      daysRemaining: input.daysRemaining,
+    }));
+
+  it("sends one reminder for an organization with three trial teams, about the earliest trial", async () => {
+    inWindow(
+      7,
+      row("org-1", "team-a", "2027-01-01T15:00:00.000Z"),
+      row("org-1", "team-b", "2027-01-01T13:00:00.000Z"),
+      row("org-1", "team-c", "2027-01-01T18:00:00.000Z"),
+    );
+    await sweep();
+    expect(notifiedFor()).toEqual([
+      {
+        organizationId: "org-1",
+        teamId: "team-b",
+        trialEndsAt: "2027-01-01T13:00:00.000Z",
+        daysRemaining: 7,
+      },
+    ]);
+  });
+
+  it("sends one reminder per organization", async () => {
+    inWindow(
+      7,
+      row("org-1", "team-a", "2027-01-01T15:00:00.000Z"),
+      row("org-2", "team-x", "2027-01-01T16:00:00.000Z"),
+      row("org-1", "team-b", "2027-01-01T15:00:00.000Z"),
+    );
+    await sweep();
+    expect(notifiedFor().map((call) => call.organizationId).sort()).toEqual([
+      "org-1",
+      "org-2",
+    ]);
+  });
+
+  it("skips rows without trialEnd", async () => {
+    inWindow(
+      7,
+      row("org-1", "team-a", null),
+      row("org-2", "team-x", null),
+      row("org-2", "team-y", "2027-01-01T16:00:00.000Z"),
+    );
+    await sweep();
+    expect(notifiedFor()).toEqual([
+      expect.objectContaining({ organizationId: "org-2", teamId: "team-y" }),
+    ]);
+  });
+
+  it("still notifies the next organization when one callback fails", async () => {
+    const log = jest.spyOn(console, "error").mockImplementation(() => undefined);
+    inWindow(
+      7,
+      row("org-1", "team-a", "2027-01-01T15:00:00.000Z"),
+      row("org-2", "team-x", "2027-01-01T16:00:00.000Z"),
+    );
+    notify.mockRejectedValueOnce(new Error("kodus-ai down"));
+    await expect(sweep()).resolves.toBeUndefined();
+    expect(notify).toHaveBeenCalledTimes(2);
+    expect(notify.mock.calls[1][0].organizationId).toBe("org-2");
+    expect(JSON.stringify(log.mock.calls)).toContain("org-1");
+  });
+
+  it("groups the 7-day and 1-day passes independently", async () => {
+    inWindow(
+      7,
+      row("org-1", "team-a", "2027-01-01T15:00:00.000Z"),
+      row("org-1", "team-b", "2027-01-01T15:00:00.000Z"),
+    );
+    inWindow(
+      1,
+      row("org-2", "team-x", "2026-12-26T15:00:00.000Z"),
+      row("org-2", "team-y", "2026-12-26T16:00:00.000Z"),
+    );
+    await sweep();
+    expect(notifiedFor()).toEqual([
+      expect.objectContaining({ organizationId: "org-1", daysRemaining: 7 }),
+      expect.objectContaining({ organizationId: "org-2", teamId: "team-x", daysRemaining: 1 }),
+    ]);
+  });
+
+  it("skips an organization whose other team's trial ends earlier, outside the window", async () => {
+    inWindow(7, row("org-1", "team-a", "2027-01-01T15:00:00.000Z"));
+    allTrials.push(row("org-1", "team-b", "2026-12-28T15:00:00.000Z"));
+    await sweep();
+    expect(notify).not.toHaveBeenCalled();
+  });
+
+  it("skips an organization whose other team's trial already ended but is still TRIAL", async () => {
+    inWindow(7, row("org-1", "team-a", "2027-01-01T15:00:00.000Z"));
+    allTrials.push(row("org-1", "team-b", "2026-12-24T10:00:00.000Z"));
+    await sweep();
+    expect(notify).not.toHaveBeenCalled();
+  });
+
+  it("does not remind again the next day for a team ending a day after the first", async () => {
+    // Today: team A is in the 7-day window, team B ends a day later.
+    inWindow(7, row("org-1", "team-a", "2027-01-01T15:00:00.000Z"));
+    allTrials.push(row("org-1", "team-b", "2027-01-02T15:00:00.000Z"));
+    await sweep();
+    expect(notifiedFor()).toEqual([
+      expect.objectContaining({ organizationId: "org-1", teamId: "team-a" }),
+    ]);
+
+    // Tomorrow: team B reaches the 7-day window, team A still ends first.
+    notify.mockClear();
+    windows = { 7: [allTrials[1]], 1: [] };
+    await sweep();
+    expect(notify).not.toHaveBeenCalled();
+  });
+
+  it("sends one reminder when two teams share the earliest trialEnd", async () => {
+    inWindow(
+      7,
+      row("org-1", "team-a", "2027-01-01T15:00:00.000Z"),
+      row("org-1", "team-b", "2027-01-01T15:00:00.000Z"),
+    );
+    await sweep();
+    expect(notify).toHaveBeenCalledTimes(1);
+  });
+
+  it("logs one summary line per pass without customer data", async () => {
+    const log = jest.spyOn(console, "log").mockImplementation(() => undefined);
+    inWindow(
+      7,
+      row("org-1", "team-a", "2027-01-01T15:00:00.000Z"),
+      row("org-1", "team-b", "2027-01-01T15:00:00.000Z"),
+      row("org-1", "team-c", "2027-01-01T15:00:00.000Z"),
+    );
+    await sweep();
+    expect(log).toHaveBeenCalledWith("Trial expiring sweep", {
+      daysAhead: 7,
+      rowsFound: 3,
+      organizationsNotified: 1,
+    });
+    expect(log).toHaveBeenCalledWith("Trial expiring sweep", {
+      daysAhead: 1,
+      rowsFound: 0,
+      organizationsNotified: 0,
+    });
+    expect(JSON.stringify(log.mock.calls)).not.toContain("org-1");
   });
 });

@@ -9,7 +9,7 @@ import {
     TrialUnlockStatus,
 } from "../entities/OrganizationLicense";
 import { UserLicense, GitTool, LicenseStatus } from "../entities/UserLicense";
-import { Between, In, IsNull, LessThan } from "typeorm";
+import { Between, In, IsNull, LessThan, Not } from "typeorm";
 import { ConnectionLicenseRepository } from "../repositories/ConnectionLicenseRepository";
 import { ConnectionLicenseService, SeatPool } from "./ConnectionLicenseService";
 import { clearCacheByPrefix } from "../config/utils/cache";
@@ -1145,6 +1145,36 @@ export class OrganizationLicenseService {
                 trialEnd: Between(windowStart, windowEnd),
             },
         });
+    }
+
+    /**
+     * Earliest trialEnd among all TRIAL rows of each given organization,
+     * in or out of any window (an ended trial not yet migrated counts).
+     * Organizations with no dated TRIAL row are absent from the map.
+     *
+     * Read-only — does not mutate license state.
+     */
+    static async findEarliestTrialEndByOrganization(
+        organizationIds: string[]
+    ): Promise<Map<string, Date>> {
+        const earliest = new Map<string, Date>();
+        if (organizationIds.length === 0) return earliest;
+        const trials = await OrganizationLicenseRepository.find({
+            select: { organizationId: true, trialEnd: true },
+            where: {
+                subscriptionStatus: SubscriptionStatus.TRIAL,
+                organizationId: In(organizationIds),
+                trialEnd: Not(IsNull()),
+            },
+        });
+        for (const trial of trials) {
+            if (!trial.trialEnd) continue;
+            const current = earliest.get(trial.organizationId);
+            if (!current || trial.trialEnd < current) {
+                earliest.set(trial.organizationId, trial.trialEnd);
+            }
+        }
+        return earliest;
     }
 
     static async updateExpiredTrials(): Promise<number> {
