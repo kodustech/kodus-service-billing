@@ -1,4 +1,5 @@
 import cron from "node-cron";
+import { frontendUrl } from "../config/utils/frontendUrl";
 import { KodusNotificationClient } from "../services/KodusNotificationClient";
 import { AutoTopUpService } from "../services/AutoTopUpService";
 import { OrganizationLicenseService } from "../services/OrganizationLicenseService";
@@ -34,7 +35,7 @@ cron.schedule("0 12 * * *", async () => {
             trialEndsAt: trial.trialEnd.toISOString(),
             daysRemaining: daysAhead,
             upgradeUrl: process.env.FRONTEND_URL
-              ? `${process.env.FRONTEND_URL}/settings/subscription`
+              ? frontendUrl("/settings/subscription")
               : undefined,
           });
         } catch (perTrialError) {
