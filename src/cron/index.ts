@@ -2,11 +2,7 @@ import cron from "node-cron";
 import { KodusNotificationClient } from "../services/KodusNotificationClient";
 import { AutoTopUpService } from "../services/AutoTopUpService";
 import { OrganizationLicenseService } from "../services/OrganizationLicenseService";
-import {
-  SAME_TRIAL_SPAN_MS,
-  hasEarlierTrialWithinSpan,
-  pickOneTrialPerOrganization,
-} from "./pickOneTrialPerOrganization";
+import { pickTrialReminders } from "./pickTrialReminders";
 
 // Rodar a cada 2 horas
 cron.schedule("0 */2 * * *", async () => {
@@ -30,27 +26,23 @@ cron.schedule("0 12 * * *", async () => {
         await OrganizationLicenseService.findTrialsExpiringInWindow(
           daysAhead
         );
-      // One reminder per organization, about its trial that ends first.
-      // Skip when another row of the organization, in any status, ended
-      // or ends up to 8 days earlier: that trial drives the reminders.
-      const candidates = pickOneTrialPerOrganization(trials);
-      const otherTrialEnds =
-        candidates.length > 0
+      // One reminder per organization, only for a row that anchors one of
+      // its trial groups (trials up to 8 days apart count as one; see
+      // trialGroupAnchors). Rows of any status count, back to the first.
+      const datedRows = trials.filter((trial) => !!trial.trialEnd);
+      const history =
+        datedRows.length > 0
           ? await OrganizationLicenseService.findTrialEndsForOrganizations(
-              candidates.map((trial) => trial.organizationId),
+              [...new Set(datedRows.map((trial) => trial.organizationId))],
               new Date(
-                Math.min(...candidates.map((t) => t.trialEnd.getTime())) -
-                  SAME_TRIAL_SPAN_MS
-              ),
-              new Date(
-                Math.max(...candidates.map((t) => t.trialEnd.getTime()))
+                Math.max(...datedRows.map((t) => t.trialEnd.getTime()))
               )
             )
           : [];
+      const candidates = pickTrialReminders(trials, history);
       let organizationsNotified = 0;
       for (const trial of candidates) {
         try {
-          if (hasEarlierTrialWithinSpan(trial, otherTrialEnds)) continue;
           await KodusNotificationClient.notifyTrialExpiring({
             organizationId: trial.organizationId,
             teamId: trial.teamId,

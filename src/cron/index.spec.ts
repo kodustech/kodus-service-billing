@@ -106,13 +106,12 @@ describe("trial expiring reminder sweep", () => {
     windows = { 7: [], 1: [] };
     findTrials.mockImplementation(async (daysAhead: number) => windows[daysAhead] ?? []);
     findTrialEnds.mockImplementation(
-      async (organizationIds: string[], from: Date, to: Date) =>
+      async (organizationIds: string[], upTo: Date) =>
         allTrials.filter(
           (trial) =>
             organizationIds.includes(trial.organizationId) &&
             trial.trialEnd &&
-            trial.trialEnd >= from &&
-            trial.trialEnd <= to,
+            trial.trialEnd <= upTo,
         ),
     );
     notify.mockResolvedValue(undefined);
@@ -272,15 +271,57 @@ describe("trial expiring reminder sweep", () => {
     ]);
   });
 
-  it("asks for rows of any status from 8 days before the earliest candidate", async () => {
+  it("asks for rows of any status up to the latest window row", async () => {
     inWindow(7, row("org-1", "team-a", "2027-01-01T15:00:00.000Z"));
     inWindow(7, row("org-2", "team-x", "2027-01-01T20:00:00.000Z"));
+    inWindow(7, row("org-1", "team-b", "2027-01-01T18:00:00.000Z"));
     await sweep();
     expect(findTrialEnds).toHaveBeenCalledWith(
       ["org-1", "org-2"],
-      at("2026-12-24T15:00:00.000Z"),
       at("2027-01-01T20:00:00.000Z"),
     );
+  });
+
+  describe("trial groups anchored on the earliest trial", () => {
+    // Teams ending on days 10, 17, 24 and 31 (any status): anchors are
+    // day 10 and day 24, so only those two send reminders.
+    const day = (n: number) =>
+      new Date(Date.UTC(2027, 0, n, 15)).toISOString();
+    const teams = [
+      row("org-1", "team-a", day(10), "active"),
+      row("org-1", "team-b", day(17), "active"),
+      row("org-1", "team-c", day(24)),
+      row("org-1", "team-d", day(31)),
+    ];
+    const sweepWith = async (inWindowIndex: number) => {
+      notify.mockClear();
+      allTrials = [...teams];
+      windows = { 7: [teams[inWindowIndex]], 1: [] };
+      await sweep();
+      return notifiedFor().map((call) => call.teamId);
+    };
+
+    it("reminds for day 10 and day 24, not for day 17 or day 31", async () => {
+      expect(await sweepWith(0)).toEqual(["team-a"]);
+      expect(await sweepWith(1)).toEqual([]);
+      expect(await sweepWith(2)).toEqual(["team-c"]);
+      expect(await sweepWith(3)).toEqual([]);
+    });
+  });
+
+  it("reminds for a later row of the window that anchors a new group", async () => {
+    // Anchor on 12-25; team B (01-01 15:00) is within 8 days of it, team C
+    // (01-02 16:00) is more than 8 days after it, both in today's window.
+    allTrials.push(row("org-1", "team-a", "2026-12-25T15:00:00.000Z", "active"));
+    inWindow(
+      7,
+      row("org-1", "team-b", "2027-01-01T15:00:00.000Z"),
+      row("org-1", "team-c", "2027-01-02T16:00:00.000Z"),
+    );
+    await sweep();
+    expect(notifiedFor()).toEqual([
+      expect.objectContaining({ organizationId: "org-1", teamId: "team-c" }),
+    ]);
   });
 
   it("sends one reminder when two teams share the earliest trialEnd", async () => {
