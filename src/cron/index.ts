@@ -2,6 +2,7 @@ import cron from "node-cron";
 import { KodusNotificationClient } from "../services/KodusNotificationClient";
 import { AutoTopUpService } from "../services/AutoTopUpService";
 import { OrganizationLicenseService } from "../services/OrganizationLicenseService";
+import { pickTrialReminders } from "./pickTrialReminders";
 
 // Rodar a cada 2 horas
 cron.schedule("0 */2 * * *", async () => {
@@ -25,9 +26,23 @@ cron.schedule("0 12 * * *", async () => {
         await OrganizationLicenseService.findTrialsExpiringInWindow(
           daysAhead
         );
-      for (const trial of trials) {
+      // One reminder per organization, only for a row that anchors one of
+      // its trial groups (trials up to 8 days apart count as one; see
+      // trialGroupAnchors). Rows of any status count, back to the first.
+      const datedRows = trials.filter((trial) => !!trial.trialEnd);
+      const history =
+        datedRows.length > 0
+          ? await OrganizationLicenseService.findTrialEndsForOrganizations(
+              [...new Set(datedRows.map((trial) => trial.organizationId))],
+              new Date(
+                Math.max(...datedRows.map((t) => t.trialEnd.getTime()))
+              )
+            )
+          : [];
+      const candidates = pickTrialReminders(trials, history);
+      let organizationsNotified = 0;
+      for (const trial of candidates) {
         try {
-          if (!trial.trialEnd) continue;
           await KodusNotificationClient.notifyTrialExpiring({
             organizationId: trial.organizationId,
             teamId: trial.teamId,
@@ -37,15 +52,21 @@ cron.schedule("0 12 * * *", async () => {
               ? `${process.env.FRONTEND_URL}/settings/subscription`
               : undefined,
           });
-        } catch (perTrialError) {
-          // Per-trial failure must not abort the loop; the client itself
-          // already swallows errors, this is belt-and-suspenders.
+          organizationsNotified++;
+        } catch (perOrganizationError) {
+          // Per-organization failure must not abort the loop; the client
+          // itself already swallows errors, this is belt-and-suspenders.
           console.error(
-            `Erro ao notificar trial expirando: orgId=${trial.organizationId}, teamId=${trial.teamId}`,
-            perTrialError
+            `Erro ao notificar trial expirando: orgId=${trial.organizationId}`,
+            perOrganizationError
           );
         }
       }
+      console.log("Trial expiring sweep", {
+        daysAhead,
+        rowsFound: trials.length,
+        organizationsNotified,
+      });
     } catch (error) {
       console.error(
         `Erro ao buscar trials expirando em ${daysAhead} dias:`,
