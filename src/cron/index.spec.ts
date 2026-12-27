@@ -1,7 +1,7 @@
 const schedule = jest.fn();
 const resume = jest.fn();
 const findTrials = jest.fn();
-const findEarliest = jest.fn();
+const findTrialEnds = jest.fn();
 const notify = jest.fn();
 jest.mock("node-cron", () => ({ __esModule: true, default: { schedule } }));
 jest.mock("../services/AutoTopUpService", () => ({
@@ -12,8 +12,8 @@ jest.mock("../services/AutoTopUpService", () => ({
 jest.mock("../services/OrganizationLicenseService", () => ({
   OrganizationLicenseService: {
     findTrialsExpiringInWindow: (...args: unknown[]) => findTrials(...args),
-    findEarliestTrialEndByOrganization: (...args: unknown[]) =>
-      findEarliest(...args),
+    findTrialEndsForOrganizations: (...args: unknown[]) =>
+      findTrialEnds(...args),
   },
 }));
 jest.mock("../services/KodusNotificationClient", () => ({
@@ -66,16 +66,27 @@ describe("monthly auto top-up resumption schedule", () => {
 
 describe("trial expiring reminder sweep", () => {
   let sweep: () => Promise<void>;
-  type Row = { organizationId: string; teamId: string; trialEnd: Date | null };
-  // Every TRIAL row of the database, in or out of today's windows.
+  type Row = {
+    organizationId: string;
+    teamId: string;
+    trialEnd: Date | null;
+    subscriptionStatus?: string;
+  };
+  // Every row of the database, any status, in or out of today's windows.
   let allTrials: Row[];
   // Rows each window returns, by daysAhead.
   let windows: Record<number, Row[]>;
   const at = (iso: string) => new Date(iso);
-  const row = (organizationId: string, teamId: string, trialEnd: string | null): Row => ({
+  const row = (
+    organizationId: string,
+    teamId: string,
+    trialEnd: string | null,
+    subscriptionStatus = "trial",
+  ): Row => ({
     organizationId,
     teamId,
     trialEnd: trialEnd ? at(trialEnd) : null,
+    subscriptionStatus,
   });
 
   beforeAll(() => {
@@ -89,22 +100,21 @@ describe("trial expiring reminder sweep", () => {
 
   beforeEach(() => {
     findTrials.mockReset();
-    findEarliest.mockReset();
+    findTrialEnds.mockReset();
     notify.mockReset();
     allTrials = [];
     windows = { 7: [], 1: [] };
     findTrials.mockImplementation(async (daysAhead: number) => windows[daysAhead] ?? []);
-    findEarliest.mockImplementation(async (organizationIds: string[]) => {
-      const earliest = new Map<string, Date>();
-      for (const trial of allTrials) {
-        if (!trial.trialEnd || !organizationIds.includes(trial.organizationId)) continue;
-        const current = earliest.get(trial.organizationId);
-        if (!current || trial.trialEnd < current) {
-          earliest.set(trial.organizationId, trial.trialEnd);
-        }
-      }
-      return earliest;
-    });
+    findTrialEnds.mockImplementation(
+      async (organizationIds: string[], from: Date, to: Date) =>
+        allTrials.filter(
+          (trial) =>
+            organizationIds.includes(trial.organizationId) &&
+            trial.trialEnd &&
+            trial.trialEnd >= from &&
+            trial.trialEnd <= to,
+        ),
+    );
     notify.mockResolvedValue(undefined);
     jest.spyOn(console, "log").mockImplementation(() => undefined);
   });
@@ -208,7 +218,7 @@ describe("trial expiring reminder sweep", () => {
 
   it("skips an organization whose other team's trial already ended but is still TRIAL", async () => {
     inWindow(7, row("org-1", "team-a", "2027-01-01T15:00:00.000Z"));
-    allTrials.push(row("org-1", "team-b", "2026-12-24T10:00:00.000Z"));
+    allTrials.push(row("org-1", "team-b", "2026-12-26T10:00:00.000Z"));
     await sweep();
     expect(notify).not.toHaveBeenCalled();
   });
@@ -227,6 +237,50 @@ describe("trial expiring reminder sweep", () => {
     windows = { 7: [allTrials[1]], 1: [] };
     await sweep();
     expect(notify).not.toHaveBeenCalled();
+  });
+
+  it("skips the later team when the earlier team's trial was already migrated off TRIAL", async () => {
+    // Team A ended 3 days before team B and the 2-hourly cron migrated it.
+    inWindow(1, row("org-1", "team-b", "2026-12-28T15:00:00.000Z"));
+    allTrials.push(row("org-1", "team-a", "2026-12-25T15:00:00.000Z", "active"));
+    await sweep();
+    expect(notify).not.toHaveBeenCalled();
+  });
+
+  it("skips the later team when the earlier row ends exactly 8 days before", async () => {
+    inWindow(7, row("org-1", "team-b", "2027-01-01T15:00:00.000Z"));
+    allTrials.push(row("org-1", "team-a", "2026-12-24T15:00:00.000Z", "active"));
+    await sweep();
+    expect(notify).not.toHaveBeenCalled();
+  });
+
+  it("reminds when the earlier row ended more than 8 days before", async () => {
+    inWindow(7, row("org-1", "team-b", "2027-01-01T15:00:00.000Z"));
+    allTrials.push(row("org-1", "team-a", "2026-12-24T14:59:59.000Z", "active"));
+    await sweep();
+    expect(notifiedFor()).toEqual([
+      expect.objectContaining({ organizationId: "org-1", teamId: "team-b" }),
+    ]);
+  });
+
+  it("reminds when another team is paid with an old trialEnd", async () => {
+    inWindow(7, row("org-1", "team-b", "2027-01-01T15:00:00.000Z"));
+    allTrials.push(row("org-1", "team-a", "2026-06-01T15:00:00.000Z", "active"));
+    await sweep();
+    expect(notifiedFor()).toEqual([
+      expect.objectContaining({ organizationId: "org-1", teamId: "team-b" }),
+    ]);
+  });
+
+  it("asks for rows of any status from 8 days before the earliest candidate", async () => {
+    inWindow(7, row("org-1", "team-a", "2027-01-01T15:00:00.000Z"));
+    inWindow(7, row("org-2", "team-x", "2027-01-01T20:00:00.000Z"));
+    await sweep();
+    expect(findTrialEnds).toHaveBeenCalledWith(
+      ["org-1", "org-2"],
+      at("2026-12-24T15:00:00.000Z"),
+      at("2027-01-01T20:00:00.000Z"),
+    );
   });
 
   it("sends one reminder when two teams share the earliest trialEnd", async () => {
