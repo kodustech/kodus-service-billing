@@ -12,8 +12,11 @@ type TrialEnd = Pick<
 
 /**
  * Only trials count for the grouping: rows still in trial, and rows
- * migrateToFreePlan moved to free_byok when the trial ran out. A team that upgraded to paid keeps its trialEnd, but that row
- * never anchors or silences another team.
+ * migrateToFreePlan moved to free_byok when the trial ran out. A team
+ * that upgraded to paid keeps its trialEnd, but that row never anchors or
+ * silences another team.
+ * Known limit (accepted by the owner): a team that chose Free mid-trial is
+ * also free_byok and still counts, so it can silence a sibling on trial.
  */
 export function countsAsTrial(row: TrialEnd): boolean {
   return (
