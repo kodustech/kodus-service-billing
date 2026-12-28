@@ -1148,20 +1148,33 @@ export class OrganizationLicenseService {
     }
 
     /**
-     * trialEnd of every row of the given organizations, in any status
-     * (TRIAL, migrated or paid), ending at or before `upTo`. The reminder
-     * sweep anchors trial groups on the earliest of them, so it sees a
-     * team's trial even after the 2-hourly cron moved it off TRIAL.
+     * trialEnd, status and plan of every row of the given organizations,
+     * in any status (TRIAL, migrated or paid), ending at or before `upTo`.
+     * The reminder sweep anchors trial groups on the earliest trial or
+     * migrated (free_byok) row, so it sees a team's trial even after the
+     * 2-hourly cron moved it off TRIAL; it ignores paid rows.
      *
      * Read-only — does not mutate license state.
      */
     static async findTrialEndsForOrganizations(
         organizationIds: string[],
         upTo: Date
-    ): Promise<Array<Pick<OrganizationLicense, "organizationId" | "trialEnd">>> {
+    ): Promise<
+        Array<
+            Pick<
+                OrganizationLicense,
+                "organizationId" | "trialEnd" | "subscriptionStatus" | "planType"
+            >
+        >
+    > {
         if (organizationIds.length === 0) return [];
         return OrganizationLicenseRepository.find({
-            select: { organizationId: true, trialEnd: true },
+            select: {
+                organizationId: true,
+                trialEnd: true,
+                subscriptionStatus: true,
+                planType: true,
+            },
             where: {
                 organizationId: In(organizationIds),
                 trialEnd: LessThanOrEqual(upTo),

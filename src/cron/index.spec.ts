@@ -71,6 +71,7 @@ describe("trial expiring reminder sweep", () => {
     teamId: string;
     trialEnd: Date | null;
     subscriptionStatus?: string;
+    planType?: string;
   };
   // Every row of the database, any status, in or out of today's windows.
   let allTrials: Row[];
@@ -82,12 +83,20 @@ describe("trial expiring reminder sweep", () => {
     teamId: string,
     trialEnd: string | null,
     subscriptionStatus = "trial",
+    planType = "teams_byok",
   ): Row => ({
     organizationId,
     teamId,
     trialEnd: trialEnd ? at(trialEnd) : null,
     subscriptionStatus,
+    planType,
   });
+  // A trial that ran out: migrateToFreePlan sets active + free_byok.
+  const migrated = (organizationId: string, teamId: string, trialEnd: string) =>
+    row(organizationId, teamId, trialEnd, "active", "free_byok");
+  // A team that upgraded to paid during its trial keeps its trialEnd.
+  const paid = (organizationId: string, teamId: string, trialEnd: string) =>
+    row(organizationId, teamId, trialEnd, "active", "teams_byok");
 
   beforeAll(() => {
     // clearMocks dropped the registrations made by the first require.
@@ -241,21 +250,21 @@ describe("trial expiring reminder sweep", () => {
   it("skips the later team when the earlier team's trial was already migrated off TRIAL", async () => {
     // Team A ended 3 days before team B and the 2-hourly cron migrated it.
     inWindow(1, row("org-1", "team-b", "2026-12-28T15:00:00.000Z"));
-    allTrials.push(row("org-1", "team-a", "2026-12-25T15:00:00.000Z", "active"));
+    allTrials.push(migrated("org-1", "team-a", "2026-12-25T15:00:00.000Z"));
     await sweep();
     expect(notify).not.toHaveBeenCalled();
   });
 
   it("skips the later team when the earlier row ends exactly 8 days before", async () => {
     inWindow(7, row("org-1", "team-b", "2027-01-01T15:00:00.000Z"));
-    allTrials.push(row("org-1", "team-a", "2026-12-24T15:00:00.000Z", "active"));
+    allTrials.push(migrated("org-1", "team-a", "2026-12-24T15:00:00.000Z"));
     await sweep();
     expect(notify).not.toHaveBeenCalled();
   });
 
   it("reminds when the earlier row ended more than 8 days before", async () => {
     inWindow(7, row("org-1", "team-b", "2027-01-01T15:00:00.000Z"));
-    allTrials.push(row("org-1", "team-a", "2026-12-24T14:59:59.000Z", "active"));
+    allTrials.push(migrated("org-1", "team-a", "2026-12-24T14:59:59.000Z"));
     await sweep();
     expect(notifiedFor()).toEqual([
       expect.objectContaining({ organizationId: "org-1", teamId: "team-b" }),
@@ -264,11 +273,39 @@ describe("trial expiring reminder sweep", () => {
 
   it("reminds when another team is paid with an old trialEnd", async () => {
     inWindow(7, row("org-1", "team-b", "2027-01-01T15:00:00.000Z"));
-    allTrials.push(row("org-1", "team-a", "2026-06-01T15:00:00.000Z", "active"));
+    allTrials.push(paid("org-1", "team-a", "2026-06-01T15:00:00.000Z"));
     await sweep();
     expect(notifiedFor()).toEqual([
       expect.objectContaining({ organizationId: "org-1", teamId: "team-b" }),
     ]);
+  });
+
+  describe("a team that upgraded to paid during its trial", () => {
+    // Today is 2026-12-28 in these dates: paid team A ends in 10 days,
+    // trial team B in 12. A's row must not anchor B's group.
+    const teamA = paid("org-1", "team-a", "2027-01-07T15:00:00.000Z");
+    const teamB = row("org-1", "team-b", "2027-01-09T15:00:00.000Z");
+
+    it.each([7, 1])("does not silence a trial team at %i days", async (daysAhead) => {
+      allTrials.push(teamA, teamB);
+      windows[daysAhead].push(teamB);
+      await sweep();
+      expect(notifiedFor()).toEqual([
+        expect.objectContaining({ organizationId: "org-1", teamId: "team-b", daysRemaining: daysAhead }),
+      ]);
+    });
+
+    it.each(["canceled", "payment_failed", "expired"])(
+      "does not count a paid row that is %s",
+      async (subscriptionStatus) => {
+        allTrials.push(row("org-1", "team-a", "2027-01-01T10:00:00.000Z", subscriptionStatus, "teams_managed"));
+        inWindow(7, row("org-1", "team-b", "2027-01-01T15:00:00.000Z"));
+        await sweep();
+        expect(notifiedFor()).toEqual([
+          expect.objectContaining({ organizationId: "org-1", teamId: "team-b" }),
+        ]);
+      },
+    );
   });
 
   it("asks for rows of any status up to the latest window row", async () => {
@@ -283,13 +320,13 @@ describe("trial expiring reminder sweep", () => {
   });
 
   describe("trial groups anchored on the earliest trial", () => {
-    // Teams ending on days 10, 17, 24 and 31 (any status): anchors are
+    // Teams ending on days 10, 17, 24 and 31 (trial or migrated): anchors are
     // day 10 and day 24, so only those two send reminders.
     const day = (n: number) =>
       new Date(Date.UTC(2027, 0, n, 15)).toISOString();
     const teams = [
-      row("org-1", "team-a", day(10), "active"),
-      row("org-1", "team-b", day(17), "active"),
+      migrated("org-1", "team-a", day(10)),
+      migrated("org-1", "team-b", day(17)),
       row("org-1", "team-c", day(24)),
       row("org-1", "team-d", day(31)),
     ];
@@ -312,7 +349,7 @@ describe("trial expiring reminder sweep", () => {
   it("reminds for a later row of the window that anchors a new group", async () => {
     // Anchor on 12-25; team B (01-01 15:00) is within 8 days of it, team C
     // (01-02 16:00) is more than 8 days after it, both in today's window.
-    allTrials.push(row("org-1", "team-a", "2026-12-25T15:00:00.000Z", "active"));
+    allTrials.push(migrated("org-1", "team-a", "2026-12-25T15:00:00.000Z"));
     inWindow(
       7,
       row("org-1", "team-b", "2027-01-01T15:00:00.000Z"),
