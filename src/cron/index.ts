@@ -28,7 +28,8 @@ cron.schedule("0 12 * * *", async () => {
         );
       // One reminder per organization, only for a row that anchors one of
       // its trial groups (trials up to 8 days apart count as one; see
-      // trialGroupAnchors). Rows of any status count, back to the first.
+      // trialGroupAnchors). Trial and migrated (free_byok) rows count, back
+      // to the first; paid rows never do.
       const datedRows = trials.filter((trial) => !!trial.trialEnd);
       const history =
         datedRows.length > 0
